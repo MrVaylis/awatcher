@@ -387,7 +387,7 @@ dependencies = [
 [[package]]
 name = "aw-client-rust"
 version = "0.1.0"
-source = "git+https://github.com/MrVaylis/aw-server-rust.git?rev=8a9ae4d3b206d58fbead1808a9fa613c764b05a8#8a9ae4d3b206d58fbead1808a9fa613c764b05a8"
+source = "git+https://github.com/MrVaylis/aw-server-rust.git?rev=773a682e5f7541d4478fab45dbbd5fec5b68b7ef#773a682e5f7541d4478fab45dbbd5fec5b68b7ef"
 dependencies = [
  "aw-models",
  "aw-transform",
@@ -409,7 +409,7 @@ dependencies = [
 [[package]]
 name = "aw-datastore"
 version = "0.1.0"
-source = "git+https://github.com/MrVaylis/aw-server-rust.git?rev=8a9ae4d3b206d58fbead1808a9fa613c764b05a8#8a9ae4d3b206d58fbead1808a9fa613c764b05a8"
+source = "git+https://github.com/MrVaylis/aw-server-rust.git?rev=773a682e5f7541d4478fab45dbbd5fec5b68b7ef#773a682e5f7541d4478fab45dbbd5fec5b68b7ef"
 dependencies = [
  "aw-models",
  "aw-transform",
@@ -427,7 +427,7 @@ dependencies = [
 [[package]]
 name = "aw-models"
 version = "0.1.0"
-source = "git+https://github.com/MrVaylis/aw-server-rust.git?rev=8a9ae4d3b206d58fbead1808a9fa613c764b05a8#8a9ae4d3b206d58fbead1808a9fa613c764b05a8"
+source = "git+https://github.com/MrVaylis/aw-server-rust.git?rev=773a682e5f7541d4478fab45dbbd5fec5b68b7ef#773a682e5f7541d4478fab45dbbd5fec5b68b7ef"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -441,7 +441,7 @@ dependencies = [
 [[package]]
 name = "aw-query"
 version = "0.1.0"
-source = "git+https://github.com/MrVaylis/aw-server-rust.git?rev=8a9ae4d3b206d58fbead1808a9fa613c764b05a8#8a9ae4d3b206d58fbead1808a9fa613c764b05a8"
+source = "git+https://github.com/MrVaylis/aw-server-rust.git?rev=773a682e5f7541d4478fab45dbbd5fec5b68b7ef#773a682e5f7541d4478fab45dbbd5fec5b68b7ef"
 dependencies = [
  "aw-datastore",
  "aw-models",
@@ -457,7 +457,7 @@ dependencies = [
 [[package]]
 name = "aw-server"
 version = "0.14.0"
-source = "git+https://github.com/MrVaylis/aw-server-rust.git?rev=8a9ae4d3b206d58fbead1808a9fa613c764b05a8#8a9ae4d3b206d58fbead1808a9fa613c764b05a8"
+source = "git+https://github.com/MrVaylis/aw-server-rust.git?rev=773a682e5f7541d4478fab45dbbd5fec5b68b7ef#773a682e5f7541d4478fab45dbbd5fec5b68b7ef"
 dependencies = [
  "android_logger",
  "aw-client-rust",
@@ -497,7 +497,7 @@ dependencies = [
 [[package]]
 name = "aw-transform"
 version = "0.1.0"
-source = "git+https://github.com/MrVaylis/aw-server-rust.git?rev=8a9ae4d3b206d58fbead1808a9fa613c764b05a8#8a9ae4d3b206d58fbead1808a9fa613c764b05a8"
+source = "git+https://github.com/MrVaylis/aw-server-rust.git?rev=773a682e5f7541d4478fab45dbbd5fec5b68b7ef#773a682e5f7541d4478fab45dbbd5fec5b68b7ef"
 dependencies = [
  "aw-models",
  "chrono",
