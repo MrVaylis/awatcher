@@ -14,7 +14,7 @@ rstest = "0.26.1"
 tempfile = "3.13.0"
 
 [dependencies]
-aw-client-rust = { git = "https://github.com/MrVaylis/aw-server-rust.git", rev = "773a682e5f7541d4478fab45dbbd5fec5b68b7ef" }
+aw-client-rust = { git = "https://github.com/MrVaylis/aw-server-rust.git", rev = "06ecf435715e444a53b73dc942080e3380d27024" }
 wayland-client = "0.31.7"
 wayland-protocols = { version = "0.32.6", features = ["staging", "client" ]}
 wayland-protocols-plasma = { version = "0.3.5", features = ["client"] }
