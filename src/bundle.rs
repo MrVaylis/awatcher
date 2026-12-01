@@ -12,7 +12,7 @@ pub async fn run(
     config_file: PathBuf,
     no_tray: bool,
     shutdown_sender: UnboundedSender<()>,
-) {
+) -> anyhow::Result<()> {
     let manager = modules::Manager::new(
         &std::env::var("PATH").unwrap_or_default(),
         config_file.parent().unwrap(),
@@ -24,5 +24,5 @@ pub async fn run(
         service.spawn();
     }
 
-    server::run(host.clone(), port).await;
+    server::run(host, port).await
 }

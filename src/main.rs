@@ -82,7 +82,10 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     #[cfg(feature = "bundle")]
     {
         tokio::select!(
-            _ = bundle_handle => Ok(()),
+            result = bundle_handle => {
+                result??;
+                Ok(())
+            },
             _ = tokio::spawn(idle_future) => Ok(()),
             _ = tokio::spawn(active_window_future) => Ok(()),
             () = sigterm => Ok(()),
