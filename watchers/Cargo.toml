@@ -14,12 +14,12 @@ rstest = "0.26.1"
 tempfile = "3.13.0"
 
 [dependencies]
-aw-client-rust = { git = "https://github.com/ActivityWatch/aw-server-rust", rev = "2875df5" }
+aw-client-rust = { git = "https://github.com/MrVaylis/aw-server-rust.git", rev = "8a9ae4d3b206d58fbead1808a9fa613c764b05a8" }
 wayland-client = "0.31.7"
 wayland-protocols = { version = "0.32.6", features = ["staging", "client" ]}
 wayland-protocols-plasma = { version = "0.3.5", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.5", features = ["client"] }
-cctk = { git = "https://github.com/pop-os/cosmic-protocols", package = "cosmic-client-toolkit", rev = "8e84152" }
+cctk = { git = "https://github.com/pop-os/cosmic-protocols", package = "cosmic-client-toolkit", rev = "8e84152fedf350d2756a2c1c90e07313acb9cdf6" }
 x11rb = { version = "0.13.1", features = ["screensaver"] }
 zbus = {version = "5.1.0", optional = true}
 chrono = "0.4.38"

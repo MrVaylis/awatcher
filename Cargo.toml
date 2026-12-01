@@ -41,8 +41,8 @@ anyhow = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "signal"] }
 
 ksni = {version = "0.2.2", optional = true}
-aw-server = { git = "https://github.com/ActivityWatch/aw-server-rust", optional = true, rev = "2875df5" }
-aw-datastore = { git = "https://github.com/ActivityWatch/aw-server-rust", optional = true, rev = "2875df5" }
+aw-server = { git = "https://github.com/MrVaylis/aw-server-rust.git", rev = "8a9ae4d3b206d58fbead1808a9fa613c764b05a8", optional = true }
+aw-datastore = { git = "https://github.com/MrVaylis/aw-server-rust.git", rev = "8a9ae4d3b206d58fbead1808a9fa613c764b05a8", optional = true }
 open = { version = "5.3.2", optional = true }
 serde = { workspace = true }
 dirs = "6"
