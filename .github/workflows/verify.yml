@@ -51,4 +51,4 @@ jobs:
       - run: sudo apt-get install -y libdbus-1-dev libxkbcommon-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --all-features --workspace
+      - run: cargo test --locked --jobs 2 --all-features --workspace -- --test-threads=1
