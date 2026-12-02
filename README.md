@@ -1,5 +1,4 @@
 # Awatcher
-[![Check](https://github.com/2e3s/awatcher/actions/workflows/verify.yml/badge.svg)](https://github.com/2e3s/awatcher/actions/workflows/verify.yml)
 [![Dependency Status](https://deps.rs/repo/github/2e3s/awatcher/status.svg)](https://deps.rs/repo/github/2e3s/awatcher)
 
 Awatcher is a window activity and idle watcher with an optional tray and UI for statistics.
@@ -12,7 +11,7 @@ The bundled executable can be used independently as it contains the server, UI a
 
 The binaries for the bundle, bundled DEB/RPM and ActivityWatch watchers replacement can be downloaded from
 [releases](https://github.com/2e3s/awatcher/releases).
-Release assets are built by GitHub Actions with [build provenance attestations](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations),
+Upstream release assets may have [build provenance attestations](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations),
 which can be verified with `gh attestation verify <file> -R 2e3s/awatcher`.
 At this moment, neither Flatpak nor AppImage support quering Wayland activity.
 
