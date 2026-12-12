@@ -30,7 +30,7 @@ serde = { version = "1.0.219", features = ["derive"] }
 rstest = "0.26.1"
 tempfile = "3.20.0"
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 watchers = { path = "./watchers", default-features = false }
 chrono = "0.4.41"
 toml = "0.9.5"

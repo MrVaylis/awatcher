@@ -1,20 +1,56 @@
 #![warn(clippy::pedantic)]
 #![allow(clippy::module_name_repetitions)]
 
+#[cfg(target_os = "linux")]
 #[macro_use]
 extern crate log;
 
-#[cfg(feature = "bundle")]
+#[cfg(all(target_os = "linux", feature = "bundle"))]
 mod bundle;
+#[cfg(target_os = "linux")]
 mod config;
 
+#[cfg(target_os = "linux")]
 use std::error::Error;
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use tokio::signal::unix::{signal, SignalKind};
-#[cfg(feature = "bundle")]
+#[cfg(all(target_os = "linux", feature = "bundle"))]
 use tokio::sync::mpsc;
+#[cfg(target_os = "linux")]
+use tokio::task::JoinSet;
+#[cfg(target_os = "linux")]
 use watchers::{run_first_supported, ReportClient, WatcherType};
 
+#[cfg(not(target_os = "linux"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("awatcher: Linux collectors are unsupported on this platform. On Windows use the interactive aw-agent.");
+    std::process::ExitCode::FAILURE
+}
+
+#[cfg(target_os = "linux")]
+async fn run_collectors(client: Arc<ReportClient>) -> Result<(), Box<dyn Error>> {
+    let mut tasks = JoinSet::new();
+    for kind in [WatcherType::Idle, WatcherType::ActiveWindow] {
+        let client = Arc::clone(&client);
+        tasks.spawn(async move {
+            let supported = run_first_supported(client, &kind).await;
+            (kind, supported)
+        });
+    }
+
+    while let Some(result) = tasks.join_next().await {
+        let (kind, supported) = result?;
+        if supported {
+            return Err(format!("{kind} watcher stopped unexpectedly").into());
+        }
+        warn!("No supported backend for {kind}");
+    }
+    Err("No supported idle or active window backend".into())
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     let config = config::from_cli()?;
@@ -58,8 +94,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
 
     let client = Arc::new(ReportClient::new(config).await?);
 
-    let idle_future = run_first_supported(Arc::clone(&client), &WatcherType::Idle);
-    let active_window_future = run_first_supported(Arc::clone(&client), &WatcherType::ActiveWindow);
+    let collectors = run_collectors(client);
     let sigterm = async {
         signal(SignalKind::terminate()).unwrap().recv().await;
         warn!("Caught SIGTERM, shutting down...");
@@ -72,8 +107,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     #[cfg(not(feature = "bundle"))]
     {
         tokio::select!(
-            _ = tokio::spawn(idle_future) => Ok(()),
-            _ = tokio::spawn(active_window_future) => Ok(()),
+            result = collectors => result,
             () = sigterm => Ok(()),
             () = sigint => Ok(()),
         )
@@ -86,11 +120,10 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
                 result??;
                 Ok(())
             },
-            _ = tokio::spawn(idle_future) => Ok(()),
-            _ = tokio::spawn(active_window_future) => Ok(()),
+            result = collectors => result,
             () = sigterm => Ok(()),
             () = sigint => Ok(()),
-            _ = shutdown_recv.recv() => Ok(()),
+            Some(()) = shutdown_recv.recv() => Ok(()),
         )
     }
 }

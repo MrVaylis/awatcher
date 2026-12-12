@@ -2,7 +2,9 @@ use image::Rgba;
 use std::{env, error::Error, fs::File, io::BufReader};
 
 fn main() -> Result<(), Box<dyn Error>> {
-    if env::var_os("CARGO_FEATURE_BUNDLE").is_some() {
+    if env::var_os("CARGO_FEATURE_BUNDLE").is_some()
+        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+    {
         let argb32 = convert("src/bundle/logo.png")?;
         std::fs::write("src/bundle/logo.argb32", argb32)?;
     }

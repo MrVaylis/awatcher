@@ -11,7 +11,7 @@ else
 endif
 
 build:
-	cargo build $(cargoflag)
+	cargo build --locked $(cargoflag)
 
 fix:
 	cargo fmt
