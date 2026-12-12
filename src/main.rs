@@ -8,6 +8,8 @@ extern crate log;
 #[cfg(all(target_os = "linux", feature = "bundle"))]
 mod bundle;
 #[cfg(target_os = "linux")]
+mod collectors;
+#[cfg(target_os = "linux")]
 mod config;
 
 #[cfg(target_os = "linux")]
@@ -19,7 +21,7 @@ use tokio::signal::unix::{signal, SignalKind};
 #[cfg(all(target_os = "linux", feature = "bundle"))]
 use tokio::sync::mpsc;
 #[cfg(target_os = "linux")]
-use tokio::task::JoinSet;
+use tokio::{sync::watch, time::Duration};
 #[cfg(target_os = "linux")]
 use watchers::{run_first_supported, ReportClient, WatcherType};
 
@@ -30,24 +32,20 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(target_os = "linux")]
-async fn run_collectors(client: Arc<ReportClient>) -> Result<(), Box<dyn Error>> {
-    let mut tasks = JoinSet::new();
+async fn run_collectors(
+    config: watchers::config::Config,
+    tasks: &mut collectors::Collectors,
+    stop: &watch::Sender<bool>,
+) -> Result<(), Box<dyn Error>> {
+    let client = Arc::new(ReportClient::new(config).await?);
     for kind in [WatcherType::Idle, WatcherType::ActiveWindow] {
         let client = Arc::clone(&client);
-        tasks.spawn(async move {
-            let supported = run_first_supported(client, &kind).await;
-            (kind, supported)
+        let stop = stop.subscribe();
+        tasks.spawn(kind, async move {
+            run_first_supported(client, &kind, stop).await
         });
     }
-
-    while let Some(result) = tasks.join_next().await {
-        let (kind, supported) = result?;
-        if supported {
-            return Err(format!("{kind} watcher stopped unexpectedly").into());
-        }
-        warn!("No supported backend for {kind}");
-    }
-    Err("No supported idle or active window backend".into())
+    tasks.wait().await.map_err(Into::into)
 }
 
 #[cfg(target_os = "linux")]
@@ -59,6 +57,8 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     #[cfg(feature = "bundle")]
     let config_file = config.config_file;
     let config = config.watchers_config;
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
 
     if config.no_server {
         warn!(
@@ -84,7 +84,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     #[cfg(feature = "bundle")]
     let (shutdown_send, mut shutdown_recv) = mpsc::unbounded_channel();
     #[cfg(feature = "bundle")]
-    let bundle_handle = tokio::spawn(bundle::run(
+    let mut bundle_handle = tokio::spawn(bundle::run(
         config.host.clone(),
         config.port,
         config_file,
@@ -92,38 +92,53 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
         shutdown_send,
     ));
 
-    let client = Arc::new(ReportClient::new(config).await?);
-
-    let collectors = run_collectors(client);
-    let sigterm = async {
-        signal(SignalKind::terminate()).unwrap().recv().await;
-        warn!("Caught SIGTERM, shutting down...");
-    };
-    let sigint = async {
-        signal(SignalKind::interrupt()).unwrap().recv().await;
-        warn!("Caught SIGINT, shutting down...");
-    };
+    let (stop, _) = watch::channel(false);
+    let mut tasks = collectors::Collectors::new();
+    #[cfg(feature = "bundle")]
+    let mut bundle_finished = false;
 
     #[cfg(not(feature = "bundle"))]
-    {
+    let result = {
         tokio::select!(
-            result = collectors => result,
-            () = sigterm => Ok(()),
-            () = sigint => Ok(()),
+            biased;
+            _ = sigterm.recv() => { warn!("Caught SIGTERM, shutting down..."); Ok(()) },
+            _ = sigint.recv() => { warn!("Caught SIGINT, shutting down..."); Ok(()) },
+            result = run_collectors(config, &mut tasks, &stop) => result,
         )
-    }
+    };
 
     #[cfg(feature = "bundle")]
-    {
+    let result = {
         tokio::select!(
-            result = bundle_handle => {
-                result??;
-                Ok(())
-            },
-            result = collectors => result,
-            () = sigterm => Ok(()),
-            () = sigint => Ok(()),
+            biased;
+            _ = sigterm.recv() => { warn!("Caught SIGTERM, shutting down..."); Ok(()) },
+            _ = sigint.recv() => { warn!("Caught SIGINT, shutting down..."); Ok(()) },
             Some(()) = shutdown_recv.recv() => Ok(()),
+            result = &mut bundle_handle => {
+                bundle_finished = true;
+                match result {
+                    Ok(result) => result.map_err(Into::into),
+                    Err(error) => Err(error.into()),
+                }
+            },
+            result = run_collectors(config, &mut tasks, &stop) => result,
         )
+    };
+
+    let cleanup = tasks.stop(&stop, Duration::from_secs(10)).await;
+    #[cfg(feature = "bundle")]
+    if !bundle_finished {
+        bundle_handle.abort();
+        if let Err(error) = bundle_handle.await {
+            if !error.is_cancelled() {
+                error!("Bundled server task failed during shutdown");
+            }
+        }
     }
+    if let Err(error) = cleanup {
+        error!("Collector cleanup: {error}");
+        result?;
+        return Err(error.into());
+    }
+    result
 }

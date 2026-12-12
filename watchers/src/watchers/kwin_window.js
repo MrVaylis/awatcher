@@ -14,6 +14,7 @@ function send(client) {
 
 let handler = function(client){
     if (client === null) {
+        callDBus("com._2e3s.Awatcher", "/com/_2e3s/Awatcher", "com._2e3s.Awatcher", "NotifyActiveWindow", "", "", "");
         return;
     }
     if (!(client.internalId in connections)) {

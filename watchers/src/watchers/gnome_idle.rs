@@ -1,9 +1,8 @@
-use super::{gnome_wayland::load_watcher, idle, Watcher};
-use crate::report_client::ReportClient;
+use super::{gnome_wayland::load_watcher, idle, Sample, Watcher};
+use crate::config::Config;
 use anyhow::Context;
 use async_trait::async_trait;
 use chrono::Utc;
-use std::sync::Arc;
 use zbus::Connection;
 
 pub struct IdleWatcher {
@@ -31,8 +30,8 @@ impl IdleWatcher {
 
 #[async_trait]
 impl Watcher for IdleWatcher {
-    async fn new(client: &Arc<ReportClient>) -> anyhow::Result<Self> {
-        let duration = client.config.idle_timeout;
+    async fn new(config: &Config) -> anyhow::Result<Self> {
+        let duration = config.idle_timeout;
         load_watcher(|| async move {
             let mut watcher = Self {
                 dbus_connection: Connection::session().await?,
@@ -44,10 +43,14 @@ impl Watcher for IdleWatcher {
         .await
     }
 
-    async fn run_iteration(&mut self, client: &Arc<ReportClient>) -> anyhow::Result<()> {
+    async fn capture(&mut self) -> anyhow::Result<Option<Sample>> {
         let seconds = self.seconds_since_input().await?;
-        client
-            .handle_idle_status(self.idle_state.get_with_last_input(Utc::now(), seconds)?)
-            .await
+        Ok(Some(Sample::Idle(
+            self.idle_state.get_with_last_input(Utc::now(), seconds)?,
+        )))
+    }
+
+    fn recovered(&mut self) {
+        self.idle_state.recovered(Utc::now());
     }
 }

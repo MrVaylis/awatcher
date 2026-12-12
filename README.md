@@ -158,6 +158,7 @@ Names of packages are from Ubuntu, other distributions may have different names.
 - Rust stable or nightly (for the bundle) toolchain
 - pkg-config
 - libssl-dev
+- libxkbcommon-dev
 - libdbus-1-dev (for the bundled version)
 - build-essential
 

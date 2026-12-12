@@ -1,8 +1,8 @@
 // This protocol extends ext_foreign_toplevel_v1
 use super::wl_connection::WlEventConnection;
-use super::{wl_connection::subscribe_state, Watcher};
-use crate::report_client::ReportClient;
-use anyhow::{anyhow, Context};
+use super::{wl_connection::subscribe_state, Sample, Watcher};
+use crate::config::Config;
+use anyhow::anyhow;
 use async_trait::async_trait;
 use cctk::cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1::{
     Event as CosmicHandleEvent, State as CosmicHandleState, ZcosmicToplevelHandleV1,
@@ -11,7 +11,6 @@ use cctk::cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_info_v1:
     Event as CosmicInfoEvent, ZcosmicToplevelInfoV1,
 };
 use std::collections::HashMap;
-use std::sync::Arc;
 use wayland_client::{
     event_created_child, globals::GlobalListContents, protocol::wl_registry, Connection, Dispatch,
     Proxy, QueueHandle,
@@ -24,17 +23,20 @@ use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_tople
 };
 
 struct WindowData {
-    app_id: String,
-    title: String,
+    app_id: Option<String>,
+    title: Option<String>,
     cosmic_handle: ZcosmicToplevelHandleV1,
     activated: bool,
 }
+
+super::wl_connection::subscribe_sync!(ToplevelState);
 
 struct ToplevelState {
     cosmic_info: ZcosmicToplevelInfoV1,
     windows: HashMap<String, WindowData>,
     current_window_id: Option<String>,
     initialized: bool,
+    finished: bool,
 }
 
 impl ToplevelState {
@@ -44,13 +46,16 @@ impl ToplevelState {
             windows: HashMap::new(),
             current_window_id: None,
             initialized: false,
+            finished: false,
         }
     }
 
     fn get_active_window(&self) -> Option<&WindowData> {
         let active_window_id = self.current_window_id.as_ref()?;
 
-        self.windows.get(active_window_id)
+        self.windows
+            .get(active_window_id)
+            .filter(|window| window.activated)
     }
 }
 
@@ -73,15 +78,16 @@ impl Dispatch<ExtForeignToplevelListV1, ()> for ToplevelState {
                 state.windows.insert(
                     id,
                     WindowData {
-                        app_id: "unknown".into(),
-                        title: "unknown".into(),
+                        app_id: None,
+                        title: None,
                         cosmic_handle,
                         activated: false,
                     },
                 );
             }
             ForeignListEvent::Finished => {
-                error!("Foreign toplevel list is finished");
+                state.finished = true;
+                state.current_window_id = None;
             }
             _ => (),
         };
@@ -107,11 +113,11 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for ToplevelState {
             match event {
                 ForeignHandleEvent::Title { title } => {
                     trace!("Title is changed for {id}: {title}");
-                    window.title = title;
+                    window.title = Some(title);
                 }
                 ForeignHandleEvent::AppId { app_id } => {
                     trace!("App ID is changed for {id}: {app_id}");
-                    window.app_id = app_id;
+                    window.app_id = Some(app_id);
                 }
                 ForeignHandleEvent::Closed => {
                     trace!("Window is closed: {id}");
@@ -158,7 +164,7 @@ impl Dispatch<ZcosmicToplevelInfoV1, ()> for ToplevelState {
                         .find_map(|(id, window)| window.activated.then(|| id.clone()));
                     if let Some(window) = toplevel_state.get_active_window() {
                         debug!(
-                            "Active window is changed: {} - {}",
+                            "Active window is changed: {:?} - {:?}",
                             window.app_id, window.title
                         );
                     }
@@ -172,7 +178,8 @@ impl Dispatch<ZcosmicToplevelInfoV1, ()> for ToplevelState {
                 );
             }
             CosmicInfoEvent::Finished => {
-                error!("Cosmic toplevel info is finished, the application may crash");
+                toplevel_state.finished = true;
+                toplevel_state.current_window_id = None;
             }
             _ => (),
         };
@@ -228,35 +235,10 @@ pub struct WindowWatcher {
     toplevel_state: ToplevelState,
 }
 
-impl WindowWatcher {
-    async fn send_active_window(&self, client: &Arc<ReportClient>) -> anyhow::Result<()> {
-        let active_window_id = self.toplevel_state.current_window_id.as_ref();
-
-        if let Some(active_window_id) = active_window_id {
-            let active_window =
-                self.toplevel_state
-                    .windows
-                    .get(active_window_id)
-                    .ok_or(anyhow!(
-                        "Current window is not found by ID {active_window_id}"
-                    ))?;
-
-            client
-                .send_active_window(&active_window.app_id, &active_window.title)
-                .await
-                .with_context(|| "Failed to send heartbeat for active window")
-        } else {
-            // This happens when a toplevel handle for the new window is received but the window is not marked as activated yet
-            info!("Current active window is unknown, skipping sending heartbeat");
-            Ok(())
-        }
-    }
-}
-
 #[async_trait]
 impl Watcher for WindowWatcher {
-    async fn new(_: &Arc<ReportClient>) -> anyhow::Result<Self> {
-        let mut connection: WlEventConnection<ToplevelState> = WlEventConnection::connect()?;
+    async fn new(_: &Config) -> anyhow::Result<Self> {
+        let mut connection: WlEventConnection<ToplevelState> = WlEventConnection::connect().await?;
 
         let _foreign_list = connection.get_ext_foreign_toplevel_list()?;
         let cosmic_info = connection.get_cosmic_toplevel_info_v2()?;
@@ -265,7 +247,12 @@ impl Watcher for WindowWatcher {
 
         connection
             .roundtrip(&mut toplevel_state)
+            .await
             .map_err(|e| anyhow!("Event queue is not processed: {e}"))?;
+        anyhow::ensure!(
+            !toplevel_state.finished,
+            "Cosmic toplevel protocol is finished"
+        );
 
         Ok(Self {
             connection,
@@ -273,11 +260,21 @@ impl Watcher for WindowWatcher {
         })
     }
 
-    async fn run_iteration(&mut self, client: &Arc<ReportClient>) -> anyhow::Result<()> {
+    async fn capture(&mut self) -> anyhow::Result<Option<Sample>> {
         self.connection
             .roundtrip(&mut self.toplevel_state)
+            .await
             .map_err(|e| anyhow!("Event queue is not processed: {e}"))?;
 
-        self.send_active_window(client).await
+        anyhow::ensure!(
+            !self.toplevel_state.finished,
+            "Cosmic toplevel protocol is finished"
+        );
+        Ok(self.toplevel_state.get_active_window().and_then(|window| {
+            Some(Sample::window(
+                window.app_id.clone()?,
+                window.title.clone()?,
+            ))
+        }))
     }
 }

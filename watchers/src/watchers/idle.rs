@@ -8,6 +8,9 @@ pub struct Tracker {
     idle_timeout: TimeDelta,
 
     idle_end: Option<DateTime<Utc>>,
+    recovery_floor: Option<DateTime<Utc>>,
+    suppress_transition: bool,
+    reactive_observed: bool,
 }
 
 pub enum Status {
@@ -30,7 +33,18 @@ impl Tracker {
             is_changed: false,
             idle_timeout,
             idle_end: None,
+            recovery_floor: None,
+            suppress_transition: false,
+            reactive_observed: false,
         }
+    }
+
+    pub(crate) fn recovered(&mut self, now: DateTime<Utc>) {
+        self.recovery_floor = Some(now);
+        self.last_input_time = now;
+        self.idle_end = None;
+        self.is_changed = false;
+        self.suppress_transition = true;
     }
 
     fn set_idle(&mut self, is_idle: bool) {
@@ -39,6 +53,7 @@ impl Tracker {
     }
 
     pub fn mark_not_idle(&mut self, now: DateTime<Utc>) {
+        self.reactive_observed = true;
         debug!("No longer idle");
         self.last_input_time = now;
         self.set_idle(false);
@@ -47,6 +62,7 @@ impl Tracker {
     }
 
     pub fn mark_idle(&mut self, _: DateTime<Utc>) {
+        self.reactive_observed = true;
         debug!("Idle again");
         self.set_idle(true);
     }
@@ -61,6 +77,9 @@ impl Tracker {
         let time_since_input = TimeDelta::seconds(i64::from(seconds_since_input));
 
         self.last_input_time = now - time_since_input;
+        if let Some(floor) = self.recovery_floor {
+            self.last_input_time = max(self.last_input_time, floor);
+        }
 
         if self.is_idle
             && u64::from(seconds_since_input) < self.idle_timeout.num_seconds().try_into().unwrap()
@@ -91,7 +110,25 @@ impl Tracker {
         Ok(self.get_status(now))
     }
 
+    pub(crate) fn get_observed_reactive(
+        &mut self,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<Status>> {
+        // After re-subscribing, absence of an event is ambiguous until the
+        // new subscription has observed a full idle threshold.
+        if let Some(floor) = self.recovery_floor {
+            if !self.reactive_observed && now - floor < self.idle_timeout {
+                return Ok(None);
+            }
+        }
+        self.get_reactive(now).map(Some)
+    }
+
     fn get_status(&mut self, now: DateTime<Utc>) -> Status {
+        if self.suppress_transition {
+            self.is_changed = false;
+            self.suppress_transition = false;
+        }
         let result = if self.is_changed {
             if self.is_idle {
                 Status::Idle {
@@ -135,6 +172,51 @@ mod tests {
         let state = Tracker::new(current_time, Duration::seconds(300));
         assert!(!state.is_idle);
         assert!(!state.is_changed);
+    }
+
+    #[test]
+    fn recovered_idle_sample_does_not_backdate_across_outage() {
+        let now = Utc.with_ymd_and_hms(2021, 3, 1, 13, 30, 0).unwrap();
+        let mut tracker = Tracker::new(now, Duration::seconds(60));
+        tracker.recovered(now);
+        match tracker
+            .get_with_last_input(now + Duration::seconds(2), 300)
+            .unwrap()
+        {
+            Status::Idle {
+                changed,
+                last_input_time,
+                duration,
+            } => {
+                assert!(!changed);
+                assert_eq!(last_input_time, now);
+                assert_eq!(duration, Duration::seconds(2));
+            }
+            Status::Active { .. } => panic!("expected idle status"),
+        }
+    }
+
+    #[test]
+    fn recovered_reactive_watcher_waits_for_observation() {
+        let now = Utc.with_ymd_and_hms(2021, 3, 1, 13, 30, 0).unwrap();
+        let mut tracker = Tracker::new(now, Duration::seconds(60));
+        tracker.recovered(now);
+        assert!(tracker
+            .get_observed_reactive(now + Duration::seconds(1))
+            .unwrap()
+            .is_none());
+        tracker.mark_idle(now + Duration::seconds(3));
+        assert!(
+            matches!(tracker.get_observed_reactive(now + Duration::seconds(3)).unwrap(), Some(Status::Idle { changed: false, last_input_time, .. }) if last_input_time == now)
+        );
+        let mut tracker = Tracker::new(now, Duration::seconds(60));
+        tracker.recovered(now);
+        assert!(matches!(
+            tracker
+                .get_observed_reactive(now + Duration::seconds(60))
+                .unwrap(),
+            Some(Status::Active { changed: false, .. })
+        ));
     }
 
     #[rstest]

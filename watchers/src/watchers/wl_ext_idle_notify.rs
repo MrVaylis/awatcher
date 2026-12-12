@@ -1,11 +1,10 @@
 use super::idle;
 use super::wl_connection::{subscribe_state, WlEventConnection};
-use super::Watcher;
-use crate::report_client::ReportClient;
+use super::{Sample, Watcher};
+use crate::config::Config;
 use anyhow::anyhow;
 use async_trait::async_trait;
 use chrono::{TimeDelta, Utc};
-use std::sync::Arc;
 use wayland_client::{
     globals::GlobalListContents,
     protocol::{wl_registry, wl_seat::WlSeat},
@@ -14,6 +13,8 @@ use wayland_client::{
 use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::Event as IdleNotificationV1Event;
 use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::ExtIdleNotificationV1;
 use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
+
+super::wl_connection::subscribe_sync!(WatcherState);
 
 struct WatcherState {
     idle_notification: ExtIdleNotificationV1,
@@ -73,18 +74,16 @@ pub struct IdleWatcher {
 
 #[async_trait]
 impl Watcher for IdleWatcher {
-    async fn new(client: &Arc<ReportClient>) -> anyhow::Result<Self> {
-        let mut connection: WlEventConnection<WatcherState> = WlEventConnection::connect()?;
+    async fn new(config: &Config) -> anyhow::Result<Self> {
+        let mut connection: WlEventConnection<WatcherState> = WlEventConnection::connect().await?;
         connection.get_ext_idle()?;
 
-        let timeout = u32::try_from(client.config.idle_timeout.num_milliseconds());
+        let timeout = u32::try_from(config.idle_timeout.num_milliseconds())?;
         let mut watcher_state = WatcherState::new(
-            connection
-                .get_ext_idle_notification(timeout.unwrap())
-                .unwrap(),
-            client.config.idle_timeout,
+            connection.get_ext_idle_notification(timeout)?,
+            config.idle_timeout,
         );
-        connection.roundtrip(&mut watcher_state).unwrap();
+        connection.roundtrip(&mut watcher_state).await?;
 
         Ok(Self {
             connection,
@@ -92,13 +91,20 @@ impl Watcher for IdleWatcher {
         })
     }
 
-    async fn run_iteration(&mut self, client: &Arc<ReportClient>) -> anyhow::Result<()> {
+    async fn capture(&mut self) -> anyhow::Result<Option<Sample>> {
         self.connection
             .roundtrip(&mut self.watcher_state)
+            .await
             .map_err(|e| anyhow!("Event queue is not processed: {e}"))?;
 
-        client
-            .handle_idle_status(self.watcher_state.idle_state.get_reactive(Utc::now())?)
-            .await
+        Ok(self
+            .watcher_state
+            .idle_state
+            .get_observed_reactive(Utc::now())?
+            .map(Sample::Idle))
+    }
+
+    fn recovered(&mut self) {
+        self.watcher_state.idle_state.recovered(Utc::now());
     }
 }

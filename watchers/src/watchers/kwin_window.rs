@@ -3,14 +3,14 @@
  * For the moment of writing, KWin doesn't implement the appropriate protocols to get a top level window.
  * Inspired by https://github.com/k0kubun/xremap/
  */
-use super::Watcher;
-use crate::report_client::ReportClient;
+use super::{Candidate, Sample};
+use crate::config::Config;
 use anyhow::{anyhow, Context};
 use async_trait::async_trait;
-use std::env::{self, temp_dir};
+use std::env;
+use std::io::Write;
 use std::path::Path;
-use std::sync::{mpsc::channel, Arc};
-use std::thread;
+use std::sync::Arc;
 use tokio::sync::Mutex;
 use zbus::interface;
 use zbus::{conn::Builder as ConnectionBuilder, Connection};
@@ -20,28 +20,66 @@ const KWIN_SCRIPT: &str = include_str!("kwin_window.js");
 
 struct KWinScript {
     dbus_connection: Connection,
-    is_loaded: bool,
+    cleanup_required: bool,
+    mutation_in_flight: bool,
 }
 
 impl KWinScript {
     fn new(dbus_connection: Connection) -> Self {
         KWinScript {
             dbus_connection,
-            is_loaded: false,
+            cleanup_required: false,
+            mutation_in_flight: false,
         }
     }
 
     async fn load(&mut self) -> anyhow::Result<()> {
-        let path = temp_dir().join("kwin_window.js");
-        std::fs::write(&path, KWIN_SCRIPT)
-            .with_context(|| format!("Failed to write kwin script to {}", path.display()))?;
+        let mut file = tempfile::Builder::new()
+            .prefix("awatcher-kwin-")
+            .suffix(".js")
+            .tempfile()?;
+        file.write_all(KWIN_SCRIPT.as_bytes())?;
+        file.flush()?;
 
-        let number = self.get_registered_number(&path).await?;
+        self.cleanup_required = true;
+        self.mutation_in_flight = true;
+        let number = self.get_registered_number(file.path()).await;
+        self.mutation_in_flight = false;
+        let number = number?;
+        self.mutation_in_flight = true;
         let result = self.start(number).await;
-        std::fs::remove_file(&path)?;
-        self.is_loaded = true;
-
+        self.mutation_in_flight = false;
         result
+    }
+
+    async fn unload_stale(&mut self) -> anyhow::Result<()> {
+        self.cleanup_required = true;
+        self.mutation_in_flight = true;
+        let result = self.unload().await;
+        self.mutation_in_flight = false;
+        result?;
+        anyhow::ensure!(!self.is_loaded().await?, "KWin script is still loaded");
+        self.cleanup_required = false;
+        Ok(())
+    }
+
+    async fn cleanup(&mut self) -> anyhow::Result<()> {
+        if !self.cleanup_required {
+            return Ok(());
+        }
+        let unloaded = self.unload().await;
+        let loaded = self.is_loaded().await?;
+        if loaded {
+            unloaded?;
+            anyhow::bail!("KWin script is still loaded after cleanup");
+        }
+        self.cleanup_required = false;
+        // Отменённый D-Bus вызов мог уже изменить состояние compositor.
+        anyhow::ensure!(
+            !self.mutation_in_flight,
+            "KWin script mutation outcome is unknown"
+        );
+        Ok(())
     }
 
     async fn is_loaded(&self) -> anyhow::Result<bool> {
@@ -172,44 +210,8 @@ impl KWinScript {
     }
 }
 
-impl Drop for KWinScript {
-    fn drop(&mut self) {
-        if self.is_loaded {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    debug!("Unloading KWin script");
-                    if let Err(e) = self.unload().await {
-                        error!("Problem during stopping KWin script: {e}");
-                    };
-                });
-        }
-    }
-}
-
-async fn send_active_window(
-    client: &ReportClient,
-    active_window: &Arc<Mutex<Option<ActiveWindow>>>,
-) -> anyhow::Result<()> {
-    let active_window = active_window.lock().await;
-
-    if let Some(active_window) = active_window.as_ref() {
-        client
-            .send_active_window(&active_window.resource_class, &active_window.caption)
-            .await
-            .with_context(|| "Failed to send heartbeat for active window")
-    } else {
-        // This always happens on the first run, since the active window information is known only after KWin script is triggered.
-        info!("No active window information known yet until window is changed");
-        Ok(())
-    }
-}
-
 struct ActiveWindow {
     resource_class: String,
-    resource_name: String,
     caption: String,
 }
 
@@ -225,89 +227,77 @@ impl ActiveWindowInterface {
         resource_class: String,
         resource_name: String,
     ) {
-        debug!("Active window class: \"{resource_class}\", name: \"{resource_name}\", caption: \"{caption}\"");
         let mut active_window = self.active_window.lock().await;
-        if let Some(active_window) = active_window.as_mut() {
-            active_window.caption = caption;
-            active_window.resource_class = resource_class;
-            active_window.resource_name = resource_name;
+        if caption.is_empty() && resource_class.is_empty() && resource_name.is_empty() {
+            *active_window = None;
         } else {
             *active_window = Some(ActiveWindow {
                 caption,
                 resource_class,
-                resource_name,
             });
         }
     }
 }
 
-pub struct WindowWatcher {
+struct KWinCandidate {
     active_window: Arc<Mutex<Option<ActiveWindow>>>,
-    // Prolong its lifetime
-    _kwin_script: KWinScript,
+    connection: Option<Connection>,
+    script: Option<KWinScript>,
+}
+
+pub(super) fn candidate() -> Box<dyn Candidate> {
+    Box::new(KWinCandidate {
+        active_window: Arc::new(Mutex::new(None)),
+        connection: None,
+        script: None,
+    })
 }
 
 #[async_trait]
-impl Watcher for WindowWatcher {
-    async fn new(_: &Arc<ReportClient>) -> anyhow::Result<Self> {
-        let mut kwin_script = KWinScript::new(Connection::session().await?);
-        if kwin_script.is_loaded().await? {
-            debug!("KWin script is already loaded, unloading");
-            kwin_script.unload().await?;
-        }
+impl Candidate for KWinCandidate {
+    async fn open(&mut self, _: &Config, _: bool) -> anyhow::Result<()> {
         if env::var("WAYLAND_DISPLAY").is_err()
             && env::var_os("XDG_SESSION_TYPE").unwrap_or("".into()) == "x11"
         {
             return Err(anyhow!("X11 should be tried instead"));
         }
-
-        kwin_script.load().await.unwrap();
-
-        let active_window = Arc::new(Mutex::new(None));
-        let active_window_interface: ActiveWindowInterface = ActiveWindowInterface {
-            active_window: Arc::clone(&active_window),
+        let interface = ActiveWindowInterface {
+            active_window: Arc::clone(&self.active_window),
         };
-
-        let (tx, rx) = channel();
-        thread::spawn(move || {
-            async fn get_connection(
-                active_window_interface: ActiveWindowInterface,
-            ) -> zbus::Result<Connection> {
-                ConnectionBuilder::session()?
-                    .name("com._2e3s.Awatcher")?
-                    .serve_at("/com/_2e3s/Awatcher", active_window_interface)?
-                    .build()
-                    .await
-            }
-
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async move {
-                    match get_connection(active_window_interface).await {
-                        Ok(connection) => {
-                            tx.send(None).unwrap();
-                            loop {
-                                connection.monitor_activity().await;
-                            }
-                        }
-                        Err(e) => tx.send(Some(e)),
-                    }
-                })
-                .unwrap();
-        });
-        if let Some(error) = rx.recv().unwrap() {
-            panic!("Failed to run a DBus interface: {error}");
+        let connection = ConnectionBuilder::session()?
+            .name("com._2e3s.Awatcher")?
+            .serve_at("/com/_2e3s/Awatcher", interface)?
+            .build()
+            .await?;
+        self.script = Some(KWinScript::new(connection.clone()));
+        self.connection = Some(connection);
+        let script = self.script.as_mut().expect("script initialized");
+        if script.is_loaded().await? {
+            script.unload_stale().await?;
         }
-
-        Ok(Self {
-            active_window,
-            _kwin_script: kwin_script,
-        })
+        script.load().await
     }
 
-    async fn run_iteration(&mut self, client: &Arc<ReportClient>) -> anyhow::Result<()> {
-        send_active_window(client, &self.active_window).await
+    async fn capture(&mut self) -> anyhow::Result<Option<Sample>> {
+        let script = self.script.as_ref().expect("opened candidate");
+        anyhow::ensure!(script.is_loaded().await?, "KWin script is no longer loaded");
+        let window = self.active_window.lock().await;
+        Ok(window
+            .as_ref()
+            .map(|window| Sample::window(window.resource_class.clone(), window.caption.clone())))
+    }
+
+    async fn close(mut self: Box<Self>) -> anyhow::Result<()> {
+        let cleanup = if let Some(mut script) = self.script.take() {
+            script.cleanup().await
+        } else {
+            Ok(())
+        };
+        let connection = if let Some(connection) = self.connection.take() {
+            connection.close().await.map_err(Into::into)
+        } else {
+            Ok(())
+        };
+        cleanup.and(connection)
     }
 }

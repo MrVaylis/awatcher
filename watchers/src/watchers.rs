@@ -7,31 +7,43 @@ mod gnome_window;
 pub mod idle;
 #[cfg(feature = "kwin_window")]
 mod kwin_window;
+mod lifecycle;
 mod wl_connection;
 mod wl_cosmic_toplevel_management;
 mod wl_ext_idle_notify;
 mod wl_foreign_toplevel_management;
 mod wl_kwin_idle;
 mod x11_connection;
-mod x11_screensaver_idle;
-mod x11_window;
+mod x11_worker;
 
 use crate::{config::Config, report_client::ReportClient};
 use async_trait::async_trait;
-use std::{fmt::Display, sync::Arc};
-use tokio::time::{sleep, timeout, Duration};
+use lifecycle::{Driver, Policy};
+use std::{collections::HashMap, fmt::Display, sync::Arc};
+use tokio::sync::watch;
+use tokio::time::Duration;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WatcherType {
     Idle,
     ActiveWindow,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CollectorExit {
+    NoUsableBackendAtStartup,
+    Shutdown,
+    UnexpectedStop,
+    CleanupFailed,
+}
+
 impl WatcherType {
-    fn sleep_time(&self, config: &Config) -> Duration {
+    fn sleep_time(&self, config: &Config) -> anyhow::Result<Duration> {
         match self {
-            WatcherType::Idle => config.poll_time_idle.to_std().unwrap(),
-            WatcherType::ActiveWindow => config.poll_time_window.to_std().unwrap(),
+            WatcherType::Idle => config.poll_time_idle.to_std(),
+            WatcherType::ActiveWindow => config.poll_time_window.to_std(),
         }
+        .map_err(Into::into)
     }
 }
 
@@ -44,115 +56,183 @@ impl Display for WatcherType {
     }
 }
 
+pub(crate) enum Sample {
+    Idle(idle::Status),
+    Window {
+        app_id: String,
+        title: String,
+        extra: Option<HashMap<String, String>>,
+    },
+}
+
+impl Sample {
+    fn window(app_id: String, title: String) -> Self {
+        Self::Window {
+            app_id,
+            title,
+            extra: None,
+        }
+    }
+
+    async fn publish(self, client: &ReportClient) -> anyhow::Result<()> {
+        match self {
+            Self::Idle(status) => client.handle_idle_status(status).await,
+            Self::Window {
+                app_id,
+                title,
+                extra,
+            } => {
+                client
+                    .send_active_window_with_extra(&app_id, &title, extra)
+                    .await
+            }
+        }
+    }
+}
+
 #[async_trait]
-pub trait Watcher: Send {
-    async fn new(client: &Arc<ReportClient>) -> anyhow::Result<Self>
+pub(crate) trait Watcher: Send + 'static {
+    async fn new(config: &Config) -> anyhow::Result<Self>
     where
         Self: Sized;
-
-    async fn run_iteration(&mut self, client: &Arc<ReportClient>) -> anyhow::Result<()>;
+    async fn capture(&mut self) -> anyhow::Result<Option<Sample>>;
+    fn recovered(&mut self) {}
 }
 
-async fn create_watcher<T: Watcher>(client: &Arc<ReportClient>, name: &str) -> Option<T> {
-    match T::new(client).await {
-        Ok(watcher) => {
-            info!("Selected watcher: {name}");
-            Some(watcher)
+#[async_trait]
+pub(crate) trait Candidate: Send {
+    async fn open(&mut self, config: &Config, recovering: bool) -> anyhow::Result<()>;
+    async fn capture(&mut self) -> anyhow::Result<Option<Sample>>;
+    async fn close(self: Box<Self>) -> anyhow::Result<()>;
+}
+
+struct SimpleCandidate<W>(Option<W>);
+
+#[async_trait]
+impl<W: Watcher> Candidate for SimpleCandidate<W> {
+    async fn open(&mut self, config: &Config, recovering: bool) -> anyhow::Result<()> {
+        let mut watcher = W::new(config).await?;
+        if recovering {
+            watcher.recovered();
         }
-        Err(e) => {
-            debug!("Watcher \"{name}\" cannot run: {e}");
-            None
-        }
+        self.0 = Some(watcher);
+        Ok(())
+    }
+
+    async fn capture(&mut self) -> anyhow::Result<Option<Sample>> {
+        self.0.as_mut().expect("opened candidate").capture().await
+    }
+
+    async fn close(self: Box<Self>) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 
-macro_rules! watch {
-    ($watcher:expr) => {
-        if let Some(watcher) = $watcher.await {
-            let watcher: Box<dyn Watcher> = Box::new(watcher);
-            return Some(watcher);
-        }
-    };
+type Factory = (&'static str, fn() -> Box<dyn Candidate>);
+
+fn simple<W: Watcher>() -> Box<dyn Candidate> {
+    Box::new(SimpleCandidate::<W>(None))
 }
 
-async fn filter_first_supported(
-    client: &Arc<ReportClient>,
-    watcher_type: &WatcherType,
-) -> Option<Box<dyn Watcher>> {
-    match watcher_type {
-        WatcherType::Idle => {
-            watch!(create_watcher::<wl_ext_idle_notify::IdleWatcher>(
-                client,
-                "Wayland idle (ext-idle-notify-v1)"
-            ));
-            watch!(create_watcher::<wl_kwin_idle::IdleWatcher>(
-                client,
-                "Wayland idle (KDE)"
-            ));
-            watch!(create_watcher::<x11_screensaver_idle::IdleWatcher>(
-                client,
-                "X11 idle (screensaver)"
-            ));
+fn factories(kind: WatcherType) -> Vec<Factory> {
+    match kind {
+        WatcherType::Idle => vec![
+            (
+                "Wayland idle (ext-idle-notify-v1)",
+                simple::<wl_ext_idle_notify::IdleWatcher>,
+            ),
+            ("Wayland idle (KDE)", simple::<wl_kwin_idle::IdleWatcher>),
+            ("X11 idle (screensaver)", x11_worker::idle_candidate),
             #[cfg(feature = "gnome")]
-            watch!(create_watcher::<gnome_idle::IdleWatcher>(
-                client,
-                "Gnome idle (Mutter/IdleMonitor)"
-            ));
-        }
-        WatcherType::ActiveWindow => {
-            watch!(create_watcher::<
-                wl_foreign_toplevel_management::WindowWatcher,
-            >(
-                client,
-                "Wayland window (wlr-foreign-toplevel-management-unstable-v1)"
-            ));
-            watch!(
-                create_watcher::<wl_cosmic_toplevel_management::WindowWatcher>(
-                    client,
-                    "Cosmic Wayland window (cosmic-toplevel-info-unstable-v1)"
-                )
-            );
-            // XWayland gives _NET_WM_NAME on some windows in KDE, but not on others
+            (
+                "Gnome idle (Mutter/IdleMonitor)",
+                simple::<gnome_idle::IdleWatcher>,
+            ),
+        ],
+        WatcherType::ActiveWindow => vec![
+            (
+                "Wayland window (wlr-foreign-toplevel-management-unstable-v1)",
+                simple::<wl_foreign_toplevel_management::WindowWatcher>,
+            ),
+            (
+                "Cosmic Wayland window",
+                simple::<wl_cosmic_toplevel_management::WindowWatcher>,
+            ),
             #[cfg(feature = "kwin_window")]
-            watch!(create_watcher::<kwin_window::WindowWatcher>(
-                client,
-                "KWin window (script)"
-            ));
+            ("KWin window (script)", kwin_window::candidate),
             #[cfg(feature = "gnome")]
-            watch!(create_watcher::<gnome_window::WindowWatcher>(
-                client,
-                "Gnome window (extension)"
-            ));
-            watch!(create_watcher::<x11_window::WindowWatcher>(
-                client,
-                "X11 window"
-            ));
-        }
-    };
-
-    None
+            (
+                "Gnome window (extension)",
+                simple::<gnome_window::WindowWatcher>,
+            ),
+            ("X11 window", x11_worker::window_candidate),
+        ],
+    }
 }
 
-pub async fn run_first_supported(client: Arc<ReportClient>, watcher_type: &WatcherType) -> bool {
-    let supported_watcher = filter_first_supported(&client, watcher_type).await;
-    if let Some(mut watcher) = supported_watcher {
-        info!("Starting {watcher_type} watcher");
-        loop {
-            let sleep_time = watcher_type.sleep_time(&client.config);
+struct DesktopDriver {
+    client: Arc<ReportClient>,
+    factories: Vec<Factory>,
+    kind: WatcherType,
+}
 
-            match timeout(sleep_time, watcher.run_iteration(&client)).await {
-                Ok(Ok(())) => { /* Successfully completed. */ }
-                Ok(Err(e)) => {
-                    error!("Error on {watcher_type} iteration: {e}");
-                }
-                Err(_) => {
-                    error!("Timeout on {watcher_type} iteration after {sleep_time:?}");
-                }
-            }
+struct Selected {
+    name: &'static str,
+    candidate: Box<dyn Candidate>,
+}
 
-            sleep(sleep_time).await;
+#[async_trait]
+impl Driver for DesktopDriver {
+    type Backend = Selected;
+    type Sample = Sample;
+
+    fn candidates(&self) -> usize {
+        self.factories.len()
+    }
+
+    fn build(&mut self, index: usize) -> Selected {
+        let (name, factory) = self.factories[index];
+        Selected {
+            name,
+            candidate: factory(),
         }
     }
 
-    false
+    async fn open(&mut self, backend: &mut Selected, recovering: bool) -> anyhow::Result<()> {
+        backend
+            .candidate
+            .open(&self.client.config, recovering)
+            .await?;
+        info!("Selected {} watcher: {}", self.kind, backend.name);
+        Ok(())
+    }
+
+    async fn capture(&mut self, backend: &mut Selected) -> anyhow::Result<Option<Sample>> {
+        backend.candidate.capture().await
+    }
+
+    async fn publish(&mut self, sample: Sample) -> anyhow::Result<()> {
+        sample.publish(&self.client).await
+    }
+
+    async fn close(&mut self, backend: Selected) -> anyhow::Result<()> {
+        backend.candidate.close().await
+    }
+}
+
+pub async fn run_first_supported(
+    client: Arc<ReportClient>,
+    watcher_type: &WatcherType,
+    stop: watch::Receiver<bool>,
+) -> CollectorExit {
+    let Ok(poll) = watcher_type.sleep_time(&client.config) else {
+        error!("Invalid polling period for {watcher_type}");
+        return CollectorExit::UnexpectedStop;
+    };
+    let mut driver = DesktopDriver {
+        client,
+        factories: factories(*watcher_type),
+        kind: *watcher_type,
+    };
+    lifecycle::run(&mut driver, stop, Policy::new(poll)).await
 }

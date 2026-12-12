@@ -1,10 +1,9 @@
 use super::wl_connection::WlEventConnection;
-use super::{wl_connection::subscribe_state, Watcher};
-use crate::report_client::ReportClient;
-use anyhow::{anyhow, Context};
+use super::{wl_connection::subscribe_state, Sample, Watcher};
+use crate::config::Config;
+use anyhow::anyhow;
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::sync::Arc;
 use wayland_client::{
     event_created_child, globals::GlobalListContents, protocol::wl_registry, Connection, Dispatch,
     Proxy, QueueHandle,
@@ -17,13 +16,16 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_m
 };
 
 struct WindowData {
-    app_id: String,
-    title: String,
+    app_id: Option<String>,
+    title: Option<String>,
 }
+
+super::wl_connection::subscribe_sync!(ToplevelState);
 
 struct ToplevelState {
     windows: HashMap<String, WindowData>,
     current_window_id: Option<String>,
+    finished: bool,
 }
 
 impl ToplevelState {
@@ -31,6 +33,7 @@ impl ToplevelState {
         Self {
             windows: HashMap::new(),
             current_window_id: None,
+            finished: false,
         }
     }
 }
@@ -51,13 +54,14 @@ impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for ToplevelState {
                 state.windows.insert(
                     id,
                     WindowData {
-                        app_id: "unknown".into(),
-                        title: "unknown".into(),
+                        app_id: None,
+                        title: None,
                     },
                 );
             }
             ManagerEvent::Finished => {
-                error!("Toplevel manager is finished, the application may crash");
+                state.finished = true;
+                state.current_window_id = None;
             }
             _ => (),
         };
@@ -83,17 +87,19 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for ToplevelState {
             match event {
                 HandleEvent::Title { title } => {
                     trace!("Title is changed for {id}: {title}");
-                    window.title = title;
+                    window.title = Some(title);
                 }
                 HandleEvent::AppId { app_id } => {
                     trace!("App ID is changed for {id}: {app_id}");
-                    window.app_id = app_id;
+                    window.app_id = Some(app_id);
                 }
                 HandleEvent::State { state } => {
                     trace!("State is changed for {id}: {state:?}");
                     if state.contains(&(HandleState::Activated as u8)) {
                         trace!("Window is activated: {id}");
                         toplevel_state.current_window_id = Some(id);
+                    } else if toplevel_state.current_window_id.as_deref() == Some(&id) {
+                        toplevel_state.current_window_id = None;
                     }
                 }
                 HandleEvent::Done => trace!("Done: {id}"),
@@ -122,37 +128,16 @@ pub struct WindowWatcher {
     toplevel_state: ToplevelState,
 }
 
-impl WindowWatcher {
-    async fn send_active_window(&self, client: &Arc<ReportClient>) -> anyhow::Result<()> {
-        let active_window_id = self
-            .toplevel_state
-            .current_window_id
-            .as_ref()
-            .ok_or(anyhow!("Current window is unknown"))?;
-        let active_window = self
-            .toplevel_state
-            .windows
-            .get(active_window_id)
-            .ok_or(anyhow!(
-                "Current window is not found by ID {active_window_id}"
-            ))?;
-
-        client
-            .send_active_window(&active_window.app_id, &active_window.title)
-            .await
-            .with_context(|| "Failed to send heartbeat for active window")
-    }
-}
-
 #[async_trait]
 impl Watcher for WindowWatcher {
-    async fn new(_: &Arc<ReportClient>) -> anyhow::Result<Self> {
-        let mut connection: WlEventConnection<ToplevelState> = WlEventConnection::connect()?;
+    async fn new(_: &Config) -> anyhow::Result<Self> {
+        let mut connection: WlEventConnection<ToplevelState> = WlEventConnection::connect().await?;
         connection.get_foreign_toplevel_manager()?;
 
         let mut toplevel_state = ToplevelState::new();
 
-        connection.roundtrip(&mut toplevel_state).unwrap();
+        connection.roundtrip(&mut toplevel_state).await?;
+        anyhow::ensure!(!toplevel_state.finished, "Toplevel manager is finished");
 
         Ok(Self {
             connection,
@@ -160,11 +145,26 @@ impl Watcher for WindowWatcher {
         })
     }
 
-    async fn run_iteration(&mut self, client: &Arc<ReportClient>) -> anyhow::Result<()> {
+    async fn capture(&mut self) -> anyhow::Result<Option<Sample>> {
         self.connection
             .roundtrip(&mut self.toplevel_state)
+            .await
             .map_err(|e| anyhow!("Event queue is not processed: {e}"))?;
 
-        self.send_active_window(client).await
+        anyhow::ensure!(
+            !self.toplevel_state.finished,
+            "Toplevel manager is finished"
+        );
+        Ok(self
+            .toplevel_state
+            .current_window_id
+            .as_ref()
+            .and_then(|id| self.toplevel_state.windows.get(id))
+            .and_then(|window| {
+                Some(Sample::window(
+                    window.app_id.clone()?,
+                    window.title.clone()?,
+                ))
+            }))
     }
 }

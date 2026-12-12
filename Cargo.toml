@@ -30,6 +30,9 @@ serde = { version = "1.0.219", features = ["derive"] }
 rstest = "0.26.1"
 tempfile = "3.20.0"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "test-util"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 watchers = { path = "./watchers", default-features = false }
 chrono = "0.4.41"
@@ -38,7 +41,7 @@ clap = { version = "4.5.45", features = ["string", "env"] }
 fern = { version = "0.7.1", features = ["colored"] }
 log = { workspace = true }
 anyhow = { workspace = true }
-tokio = { workspace = true, features = ["rt", "macros", "signal"] }
+tokio = { workspace = true, features = ["rt", "macros", "signal", "sync", "time"] }
 
 ksni = {version = "0.2.2", optional = true}
 aw-server = { git = "https://github.com/MrVaylis/aw-server-rust.git", rev = "a85426e7b2b0d870e9634cb1465b0dd7b9c5872e", optional = true }

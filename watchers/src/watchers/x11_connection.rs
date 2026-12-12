@@ -1,10 +1,203 @@
 use anyhow::{anyhow, bail, Context};
 use log::warn;
-use std::{env, str};
+use rustix::event::{poll, PollFd, PollFlags};
+use socket2::{Domain, SockAddr, Socket, Type};
+use std::{
+    env,
+    io::{self, IoSlice},
+    net::{TcpStream, ToSocketAddrs},
+    os::{
+        fd::AsFd,
+        unix::{ffi::OsStringExt, net::UnixStream},
+    },
+    str,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
 use x11rb::connection::Connection;
 use x11rb::protocol::screensaver::ConnectionExt as ScreensaverConnectionExt;
 use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt, GetPropertyReply, Window};
-use x11rb::rust_connection::RustConnection;
+use x11rb::{
+    reexports::x11rb_protocol::{
+        parse_display::{parse_display, ConnectAddress},
+        xauth::get_auth,
+    },
+    rust_connection::{DefaultStream, PollMode, RustConnection, Stream},
+    utils::RawFdContainer,
+};
+
+pub(super) struct Deadline {
+    cancelled: AtomicBool,
+    until: Mutex<Instant>,
+}
+
+impl Deadline {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cancelled: AtomicBool::new(false),
+            until: Mutex::new(Instant::now()),
+        })
+    }
+
+    pub(super) fn reset(&self, duration: Duration) {
+        *self.until.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now() + duration;
+    }
+
+    pub(super) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    fn check(&self) -> io::Result<Duration> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::other("X11 operation cancelled"));
+        }
+        let remaining = self
+            .until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "X11 deadline elapsed",
+            ));
+        }
+        Ok(remaining)
+    }
+
+    fn wait(&self, fd: &impl AsFd, flags: PollFlags) -> io::Result<()> {
+        let mut fds = [PollFd::new(fd, flags)];
+        loop {
+            let remaining = self.check()?;
+            let millis = remaining.as_millis().clamp(1, 100) as i32;
+            match poll(&mut fds, millis) {
+                Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+                Ok(_) => {
+                    self.check()?;
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+struct DeadlineStream {
+    inner: DefaultStream,
+    deadline: Arc<Deadline>,
+}
+
+impl Stream for DeadlineStream {
+    fn poll(&self, mode: PollMode) -> io::Result<()> {
+        let mut flags = PollFlags::empty();
+        if mode.readable() {
+            flags |= PollFlags::IN;
+        }
+        if mode.writable() {
+            flags |= PollFlags::OUT;
+        }
+        self.deadline.wait(&self.inner, flags)
+    }
+
+    fn read(&self, buf: &mut [u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+        self.deadline.check()?;
+        self.inner.read(buf, fds)
+    }
+
+    fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+        self.deadline.check()?;
+        self.inner.write(buf, fds)
+    }
+
+    fn write_vectored(
+        &self,
+        bufs: &[IoSlice<'_>],
+        fds: &mut Vec<RawFdContainer>,
+    ) -> io::Result<usize> {
+        self.deadline.check()?;
+        self.inner.write_vectored(bufs, fds)
+    }
+}
+
+fn connect_socket(address: &SockAddr, deadline: &Deadline) -> io::Result<Socket> {
+    deadline.check()?;
+    let socket = Socket::new(address.domain(), Type::STREAM, None)?;
+    socket.set_nonblocking(true)?;
+    match socket.connect(address) {
+        Ok(()) => {}
+        Err(error)
+            if error.raw_os_error() == Some(rustix::io::Errno::INPROGRESS.raw_os_error()) =>
+        {
+            deadline.wait(&socket, PollFlags::OUT)?;
+            if let Some(error) = socket.take_error()? {
+                return Err(error);
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(socket)
+}
+
+fn connect_display(
+    display: &str,
+    deadline: Arc<Deadline>,
+) -> anyhow::Result<(RustConnection<DeadlineStream>, usize)> {
+    let parsed = parse_display(Some(display))?;
+    let screen = usize::from(parsed.screen);
+    let mut last_error = None;
+    for address in parsed.connect_instruction() {
+        deadline.check()?;
+        // Address resolution and authority-file loading are isolated in the owning worker.
+        // Socket connect, handshake and all protocol requests share the cancellable deadline.
+        let addresses = match address {
+            ConnectAddress::Socket(path) => {
+                let mut abstract_path = vec![0];
+                abstract_path.extend(path.as_bytes());
+                vec![
+                    SockAddr::unix(std::ffi::OsString::from_vec(abstract_path))?,
+                    SockAddr::unix(path)?,
+                ]
+            }
+            ConnectAddress::Hostname(host, port) => (host, port)
+                .to_socket_addrs()?
+                .map(SockAddr::from)
+                .collect(),
+            _ => continue,
+        };
+        for address in addresses {
+            let socket = match connect_socket(&address, &deadline) {
+                Ok(socket) => socket,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            let (inner, (family, address_bytes)) = if address.domain() == Domain::UNIX {
+                DefaultStream::from_unix_stream(UnixStream::from(socket))?
+            } else {
+                DefaultStream::from_tcp_stream(TcpStream::from(socket))?
+            };
+            let (auth_name, auth_data) = get_auth(family, &address_bytes, parsed.display)
+                .unwrap_or(None)
+                .unwrap_or_default();
+            deadline.check()?;
+            let stream = DeadlineStream {
+                inner,
+                deadline: deadline.clone(),
+            };
+            let connection = RustConnection::connect_to_stream_with_auth_info(
+                stream, screen, auth_name, auth_data,
+            )?;
+            return Ok((connection, screen));
+        }
+    }
+    Err(last_error
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow!("No usable X11 address")))
+}
 
 pub struct WindowData {
     pub title: String,
@@ -13,18 +206,17 @@ pub struct WindowData {
 }
 
 pub struct X11Client {
-    connection: RustConnection,
+    connection: RustConnection<DeadlineStream>,
     screen_root: Window,
 }
 
 impl X11Client {
-    pub fn new() -> anyhow::Result<Self> {
-        if env::var("DISPLAY").is_err() {
-            warn!("DISPLAY is not set, setting to the default value \":0\"");
-            env::set_var("DISPLAY", ":0");
-        }
-
-        let (connection, screen_num) = x11rb::connect(None)?;
+    pub fn new(deadline: Arc<Deadline>) -> anyhow::Result<Self> {
+        let display = env::var("DISPLAY").unwrap_or_else(|_| {
+            warn!("DISPLAY is not set, using the default value :0");
+            ":0".into()
+        });
+        let (connection, screen_num) = connect_display(&display, deadline)?;
         let screen_root = connection.setup().roots[screen_num].root;
 
         Ok(X11Client {
@@ -33,68 +225,45 @@ impl X11Client {
         })
     }
 
-    fn reconnect(&mut self) {
-        match x11rb::connect(None) {
-            Ok((connection, screen_num)) => {
-                self.screen_root = connection.setup().roots[screen_num].root;
-                self.connection = connection;
-            }
-            Err(e) => error!("Failed to reconnect to X11: {e}"),
-        };
+    pub fn seconds_since_last_input(&self) -> anyhow::Result<u32> {
+        let reply = self
+            .connection
+            .screensaver_query_info(self.screen_root)?
+            .reply()?;
+
+        Ok(reply.ms_since_user_input / 1000)
     }
 
-    fn execute_with_reconnect<T>(
-        &mut self,
-        action: fn(&Self) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        match action(self) {
-            Ok(v) => Ok(v),
-            Err(_) => {
-                self.reconnect();
-                action(self)
-            }
+    pub fn active_window_data(&self) -> anyhow::Result<Option<WindowData>> {
+        let client = self;
+        let focus: Window = client.find_active_window()?;
+        if focus == 0 || focus == 1 || focus == client.screen_root {
+            return Ok(None);
         }
-    }
 
-    pub fn seconds_since_last_input(&mut self) -> anyhow::Result<u32> {
-        self.execute_with_reconnect(|client| {
-            let reply = client
-                .connection
-                .screensaver_query_info(client.screen_root)?
-                .reply()?;
+        let name = client.get_property(
+            focus,
+            client.intern_atom("_NET_WM_NAME")?,
+            "_NET_WM_NAME",
+            client.intern_atom("UTF8_STRING")?,
+            u32::MAX,
+        )?;
+        let class = client.get_property(
+            focus,
+            AtomEnum::WM_CLASS.into(),
+            "WM_CLASS",
+            AtomEnum::STRING.into(),
+            u32::MAX,
+        )?;
 
-            Ok(reply.ms_since_user_input / 1000)
-        })
-    }
+        let title = str::from_utf8(&name.value).with_context(|| "Invalid title UTF")?;
+        let (instance, class) = parse_wm_class(&class)?;
 
-    pub fn active_window_data(&mut self) -> anyhow::Result<WindowData> {
-        self.execute_with_reconnect(|client| {
-            let focus: Window = client.find_active_window()?;
-
-            let name = client.get_property(
-                focus,
-                client.intern_atom("_NET_WM_NAME")?,
-                "_NET_WM_NAME",
-                client.intern_atom("UTF8_STRING")?,
-                u32::MAX,
-            )?;
-            let class = client.get_property(
-                focus,
-                AtomEnum::WM_CLASS.into(),
-                "WM_CLASS",
-                AtomEnum::STRING.into(),
-                u32::MAX,
-            )?;
-
-            let title = str::from_utf8(&name.value).with_context(|| "Invalid title UTF")?;
-            let (instance, class) = parse_wm_class(&class)?;
-
-            Ok(WindowData {
-                title: title.to_string(),
-                app_id: class,
-                wm_instance: instance,
-            })
-        })
+        Ok(Some(WindowData {
+            title: title.to_string(),
+            app_id: class,
+            wm_instance: instance,
+        }))
     }
 
     fn get_property(
@@ -174,5 +343,32 @@ fn parse_wm_class(property: &GetPropertyReply) -> anyhow::Result<(String, String
         ))
     } else {
         bail!("Missing null byte")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_socket_has_finite_deadline() {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let deadline = Deadline::new();
+        deadline.reset(Duration::from_millis(25));
+        let started = Instant::now();
+        assert_eq!(
+            deadline.wait(&socket, PollFlags::IN).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn cancelled_socket_does_not_wait_for_peer() {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let deadline = Deadline::new();
+        deadline.reset(Duration::from_secs(10));
+        deadline.cancel();
+        assert!(deadline.wait(&socket, PollFlags::IN).is_err());
     }
 }

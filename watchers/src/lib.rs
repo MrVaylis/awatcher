@@ -9,4 +9,4 @@ mod watchers;
 
 pub use crate::report_client::ReportClient;
 pub use crate::watchers::run_first_supported;
-pub use crate::watchers::WatcherType;
+pub use crate::watchers::{CollectorExit, WatcherType};

@@ -23,16 +23,14 @@ where
 {
     if is_gnome() && is_wayland() {
         debug!("Gnome Wayland detected");
-        let mut watcher = Err(anyhow::anyhow!(""));
-        for _ in 0..3 {
-            watcher = loader().await;
-            if let Err(e) = &watcher {
-                debug!("Failed to load Gnome Wayland watcher: {e}");
-                tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+        for _ in 0..2 {
+            match loader().await {
+                Ok(watcher) => return Ok(watcher),
+                Err(e) => debug!("Failed to load Gnome Wayland watcher: {e}"),
             }
+            tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
         }
-
-        watcher
+        loader().await
     } else {
         loader().await
     }

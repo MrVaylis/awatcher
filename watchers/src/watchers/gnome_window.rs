@@ -1,26 +1,23 @@
-use crate::report_client::ReportClient;
+use crate::config::Config;
 use anyhow::Context;
 use async_trait::async_trait;
 use serde::Deserialize;
-use std::sync::Arc;
 use zbus::Connection;
 
-use super::{gnome_wayland::load_watcher, Watcher};
+use super::{gnome_wayland::load_watcher, Sample, Watcher};
 
 pub struct WindowWatcher {
     dbus_connection: Connection,
-    last_title: String,
-    last_app_id: String,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 struct WindowData {
     title: String,
     wm_class: String,
 }
 
 impl WindowWatcher {
-    async fn get_window_data(&self) -> anyhow::Result<WindowData> {
+    async fn get_window_data(&self) -> anyhow::Result<Option<WindowData>> {
         let call_response = self
             .dbus_connection
             .call_method(
@@ -40,58 +37,30 @@ impl WindowWatcher {
                     .with_context(|| "DBus interface cannot be parsed as string")?;
                 if json == "{}" {
                     trace!("No window is active (empty JSON)");
-                    return Ok(WindowData::default());
+                    return Ok(None);
                 }
-                serde_json::from_str(&json).with_context(|| {
-                    format!("DBus interface org.gnome.shell.extensions.FocusedWindow returned wrong JSON: {json}")
-                })
+                serde_json::from_str(&json)
+                    .map(Some)
+                    .context("FocusedWindow extension returned invalid JSON")
             }
             Err(e) => {
                 if e.to_string().contains("No window in focus") {
                     trace!("No window is active");
-                    Ok(WindowData::default())
+                    Ok(None)
                 } else {
                     Err(e.into())
                 }
             }
         }
     }
-
-    async fn send_active_window(&mut self, client: &ReportClient) -> anyhow::Result<()> {
-        let data = self.get_window_data().await;
-        if let Err(e) = data {
-            if e.to_string().contains("Object does not exist at path") {
-                trace!("The extension seems to have stopped");
-                return Ok(());
-            }
-            return Err(e);
-        }
-        let data = data?;
-
-        if data.wm_class != self.last_app_id || data.title != self.last_title {
-            debug!(
-                r#"Changed window app_id="{}", title="{}""#,
-                data.wm_class, data.title
-            );
-            self.last_app_id = data.wm_class;
-            self.last_title = data.title;
-        }
-
-        client
-            .send_active_window(&self.last_app_id, &self.last_title)
-            .await
-            .with_context(|| "Failed to send heartbeat for active window")
-    }
 }
 
 #[async_trait]
 impl Watcher for WindowWatcher {
-    async fn new(_: &Arc<ReportClient>) -> anyhow::Result<Self> {
+    async fn new(_: &Config) -> anyhow::Result<Self> {
         load_watcher(|| async move {
             let watcher = Self {
                 dbus_connection: Connection::session().await?,
-                last_app_id: String::new(),
-                last_title: String::new(),
             };
             watcher.get_window_data().await?;
 
@@ -100,7 +69,10 @@ impl Watcher for WindowWatcher {
         .await
     }
 
-    async fn run_iteration(&mut self, client: &Arc<ReportClient>) -> anyhow::Result<()> {
-        self.send_active_window(client).await
+    async fn capture(&mut self) -> anyhow::Result<Option<Sample>> {
+        Ok(self
+            .get_window_data()
+            .await?
+            .map(|data| Sample::window(data.wm_class, data.title)))
     }
 }

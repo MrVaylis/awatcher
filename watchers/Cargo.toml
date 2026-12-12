@@ -13,6 +13,9 @@ path = "src/lib.rs"
 rstest = "0.26.1"
 tempfile = "3.13.0"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "test-util"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 aw-client-rust = { git = "https://github.com/MrVaylis/aw-server-rust.git", rev = "a85426e7b2b0d870e9634cb1465b0dd7b9c5872e" }
 wayland-client = "0.31.7"
@@ -21,6 +24,8 @@ wayland-protocols-plasma = { version = "0.3.5", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.5", features = ["client"] }
 cctk = { git = "https://github.com/pop-os/cosmic-protocols", package = "cosmic-client-toolkit", rev = "8e84152fedf350d2756a2c1c90e07313acb9cdf6" }
 x11rb = { version = "0.13.1", features = ["screensaver"] }
+rustix = { version = "0.38.42", features = ["event"] }
+socket2 = "0.6.0"
 zbus = {version = "5.1.0", optional = true}
 chrono = "0.4.38"
 toml = "0.9.2"
@@ -33,7 +38,8 @@ gethostname = "1.0.2"
 log = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1.83"
-tokio = { workspace = true, features = ["time", "sync", "macros"] }
+tempfile = "3.13.0"
+tokio = { workspace = true, features = ["time", "sync", "macros", "net", "rt"] }
 
 [features]
 default = ["gnome", "kwin_window"]

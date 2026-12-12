@@ -1,7 +1,21 @@
-use anyhow::Context;
+use anyhow::{anyhow, Context};
+use std::{
+    cell::RefCell,
+    env,
+    io::ErrorKind,
+    ops::RangeInclusive,
+    os::fd::OwnedFd,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+use tokio::{io::unix::AsyncFd, net::UnixStream};
 use wayland_client::{
-    globals::{registry_queue_init, GlobalList, GlobalListContents},
-    protocol::{wl_registry, wl_seat::WlSeat},
+    backend::WaylandError,
+    globals::Global,
+    protocol::{wl_callback, wl_registry, wl_seat::WlSeat},
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
 };
 
@@ -32,7 +46,243 @@ macro_rules! subscribe_state {
 }
 pub(crate) use subscribe_state;
 
+macro_rules! subscribe_sync {
+    ($state:ty) => {
+        impl
+            wayland_client::Dispatch<
+                wayland_client::protocol::wl_callback::WlCallback,
+                std::sync::Arc<std::sync::atomic::AtomicBool>,
+            > for $state
+        {
+            fn event(
+                _: &mut Self,
+                _: &wayland_client::protocol::wl_callback::WlCallback,
+                _: wayland_client::protocol::wl_callback::Event,
+                done: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+                done.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    };
+}
+pub(crate) use subscribe_sync;
+
+#[derive(Default)]
+struct RegistryState {
+    globals: Vec<Global>,
+}
+
+subscribe_sync!(RegistryState);
+
+impl Dispatch<wl_registry::WlRegistry, ()> for RegistryState {
+    fn event(
+        state: &mut Self,
+        _: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => state.globals.push(Global {
+                name,
+                interface,
+                version,
+            }),
+            wl_registry::Event::GlobalRemove { name } => {
+                state.globals.retain(|global| global.name != name)
+            }
+            _ => {}
+        }
+    }
+}
+
+struct GlobalList {
+    registry: wl_registry::WlRegistry,
+    queue: EventQueue<RegistryState>,
+    state: RegistryState,
+    bound: RefCell<Vec<u32>>,
+}
+
+impl GlobalList {
+    fn bind<I, T, U>(
+        &self,
+        qh: &QueueHandle<T>,
+        versions: RangeInclusive<u32>,
+        data: U,
+    ) -> anyhow::Result<I>
+    where
+        I: Proxy + 'static,
+        T: Dispatch<I, U> + 'static,
+        U: Send + Sync + 'static,
+    {
+        let global = self
+            .state
+            .globals
+            .iter()
+            .find(|global| {
+                global.interface == I::interface().name && global.version >= *versions.start()
+            })
+            .ok_or_else(|| anyhow!("Wayland global {} unavailable", I::interface().name))?;
+        self.bound.borrow_mut().push(global.name);
+        Ok(self
+            .registry
+            .bind(global.name, global.version.min(*versions.end()), qh, data))
+    }
+
+    fn update(&mut self) -> anyhow::Result<()> {
+        self.queue.dispatch_pending(&mut self.state)?;
+        if self
+            .bound
+            .get_mut()
+            .iter()
+            .any(|name| !self.state.globals.iter().any(|global| global.name == *name))
+        {
+            anyhow::bail!("A bound Wayland global was removed");
+        }
+        Ok(())
+    }
+}
+
+async fn connect_async() -> anyhow::Result<Connection> {
+    if env::var_os("WAYLAND_SOCKET").is_some() {
+        // The inherited descriptor is already connected; no socket connect or roundtrip here.
+        return Connection::connect_to_env().context("Unable to use inherited Wayland socket");
+    }
+    let display =
+        PathBuf::from(env::var_os("WAYLAND_DISPLAY").context("WAYLAND_DISPLAY is missing")?);
+    let path = if display.is_absolute() {
+        display
+    } else {
+        let runtime =
+            PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is missing")?);
+        anyhow::ensure!(runtime.is_absolute(), "XDG_RUNTIME_DIR must be absolute");
+        runtime.join(display)
+    };
+    let stream = UnixStream::connect(path)
+        .await
+        .context("Unable to connect to Wayland compositor")?;
+    Ok(Connection::from_socket(stream.into_std()?)?)
+}
+
+fn would_block(error: &WaylandError) -> bool {
+    matches!(error, WaylandError::Io(error) if error.kind() == ErrorKind::WouldBlock)
+}
+
+async fn roundtrip_async<T>(
+    connection: &Connection,
+    fd: &AsyncFd<OwnedFd>,
+    queue: &mut EventQueue<T>,
+    state: &mut T,
+) -> anyhow::Result<()>
+where
+    T: Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> + 'static,
+{
+    let done = Arc::new(AtomicBool::new(false));
+    connection.display().sync(&queue.handle(), done.clone());
+    loop {
+        queue.dispatch_pending(state)?;
+        if done.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        loop {
+            match connection.flush() {
+                Ok(()) => break,
+                Err(error) if would_block(&error) => {
+                    let mut ready = fd.writable().await?;
+                    ready.clear_ready();
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // Never hold a read guard over an await; an abandoned guard would
+        // otherwise interfere with another queue reading the connection.
+        let read = connection.prepare_read().map(|guard| guard.read());
+        match read {
+            Some(Ok(_)) => {}
+            Some(Err(error)) if would_block(&error) => {
+                let mut ready = fd.readable().await?;
+                ready.clear_ready();
+            }
+            Some(Err(error)) => return Err(error.into()),
+            None => {
+                connection.backend().dispatch_inner_queue()?;
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream as StdUnixStream,
+        time::Duration,
+    };
+
+    #[tokio::test]
+    async fn stalled_wayland_roundtrip_does_not_block_runtime() {
+        let (socket, _peer) = StdUnixStream::pair().unwrap();
+        let connection = Connection::from_socket(socket).unwrap();
+        let fd =
+            AsyncFd::new(connection.backend().poll_fd().try_clone_to_owned().unwrap()).unwrap();
+        let mut queue = connection.new_event_queue::<RegistryState>();
+        let mut state = RegistryState::default();
+        let result = tokio::time::timeout(
+            Duration::from_millis(30),
+            roundtrip_async(&connection, &fd, &mut queue, &mut state),
+        )
+        .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn synthetic_wayland_sync_callback_completes() {
+        let (socket, mut peer) = StdUnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        peer.set_write_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            let mut request = [0u8; 12];
+            peer.read_exact(&mut request).unwrap();
+            let object_id = u32::from_ne_bytes(request[0..4].try_into().unwrap());
+            let header = u32::from_ne_bytes(request[4..8].try_into().unwrap());
+            let callback = u32::from_ne_bytes(request[8..12].try_into().unwrap());
+            assert_eq!(object_id, 1);
+            assert_eq!(header, 12 << 16);
+            // wl_callback.done, followed by wl_display.delete_id.
+            let response = [callback, 12 << 16, 0, 1, (12 << 16) | 1, callback];
+            for value in response {
+                peer.write_all(&value.to_ne_bytes()).unwrap();
+            }
+            peer
+        });
+        let connection = Connection::from_socket(socket).unwrap();
+        let fd =
+            AsyncFd::new(connection.backend().poll_fd().try_clone_to_owned().unwrap()).unwrap();
+        let mut queue = connection.new_event_queue::<RegistryState>();
+        let mut state = RegistryState::default();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            roundtrip_async(&connection, &fd, &mut queue, &mut state),
+        )
+        .await;
+        let _peer = server.join().unwrap();
+        result.expect("synthetic roundtrip deadline").unwrap();
+    }
+}
+
 pub struct WlEventConnection<T> {
+    connection: Connection,
+    fd: AsyncFd<OwnedFd>,
     globals: GlobalList,
     event_queue: EventQueue<T>,
     queue_handle: QueueHandle<T>,
@@ -40,32 +290,36 @@ pub struct WlEventConnection<T> {
 
 impl<T> WlEventConnection<T>
 where
-    T: Dispatch<wl_registry::WlRegistry, GlobalListContents>
-        + Dispatch<wl_registry::WlRegistry, ()>
-        + 'static,
+    T: Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> + 'static,
 {
-    pub fn connect() -> anyhow::Result<Self> {
-        let connection = Connection::connect_to_env()
-            .with_context(|| "Unable to connect to Wayland compositor")?;
-        let display = connection.display();
-        let (globals, event_queue) = registry_queue_init::<T>(&connection)?;
-
+    pub async fn connect() -> anyhow::Result<Self> {
+        let connection = connect_async().await?;
+        let fd = AsyncFd::new(connection.backend().poll_fd().try_clone_to_owned()?)?;
+        let mut queue = connection.new_event_queue::<RegistryState>();
+        let registry = connection.display().get_registry(&queue.handle(), ());
+        let mut state = RegistryState::default();
+        roundtrip_async(&connection, &fd, &mut queue, &mut state).await?;
+        let globals = GlobalList {
+            registry,
+            queue,
+            state,
+            bound: RefCell::new(Vec::new()),
+        };
+        let event_queue = connection.new_event_queue::<T>();
         let queue_handle = event_queue.handle();
 
-        let _registry = display.get_registry(&queue_handle, ());
-
         Ok(Self {
+            connection,
+            fd,
             globals,
             event_queue,
             queue_handle,
         })
     }
 
-    pub fn roundtrip(&mut self, state: &mut T) -> anyhow::Result<()> {
-        self.event_queue
-            .roundtrip(state)
-            .map_err(std::convert::Into::into)
-            .map(|_| ())
+    pub async fn roundtrip(&mut self, state: &mut T) -> anyhow::Result<()> {
+        roundtrip_async(&self.connection, &self.fd, &mut self.event_queue, state).await?;
+        self.globals.update()
     }
 
     pub fn get_foreign_toplevel_manager(&self) -> anyhow::Result<ZwlrForeignToplevelManagerV1>
