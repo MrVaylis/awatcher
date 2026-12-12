@@ -143,8 +143,21 @@ pub fn new_with_cli(matches: &ArgMatches) -> anyhow::Result<FileConfig> {
     let mut config = FileConfig::new(config_path)?;
 
     merge_cli(&mut config, matches);
+    validate_polling(&config)?;
 
     Ok(config)
+}
+
+fn validate_polling(config: &FileConfig) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        config.client.poll_time_idle_seconds > 0,
+        "poll-time-idle must be positive"
+    );
+    anyhow::ensure!(
+        config.client.poll_time_window_seconds > 0,
+        "poll-time-window must be positive"
+    );
+    Ok(())
 }
 
 fn merge_cli(config: &mut FileConfig, matches: &ArgMatches) {
@@ -267,6 +280,49 @@ mod tests {
     use std::path::Path;
     use std::sync::Mutex;
     use tempfile::tempdir;
+
+    #[test]
+    fn merged_polling_rejects_zero() {
+        for (argument, field) in [
+            ("poll-time-idle", "poll-time-idle-seconds"),
+            ("poll-time-window", "poll-time-window-seconds"),
+        ] {
+            let matches = Command::new("test")
+                .arg(
+                    Arg::new("poll-time-idle")
+                        .long("poll-time-idle")
+                        .value_parser(value_parser!(u32)),
+                )
+                .arg(
+                    Arg::new("poll-time-window")
+                        .long("poll-time-window")
+                        .value_parser(value_parser!(u32)),
+                )
+                .arg(
+                    Arg::new("idle-timeout")
+                        .long("idle-timeout")
+                        .value_parser(value_parser!(u32)),
+                )
+                .arg(
+                    Arg::new("port")
+                        .long("port")
+                        .value_parser(value_parser!(u16)),
+                )
+                .arg(
+                    Arg::new("host")
+                        .long("host")
+                        .value_parser(value_parser!(String)),
+                )
+                .try_get_matches_from(["test", &format!("--{argument}"), "0"])
+                .unwrap();
+            let mut cli = FileConfig::default();
+            merge_cli(&mut cli, &matches);
+            assert!(validate_polling(&cli).is_err());
+            let file: FileConfig = toml::from_str(&format!("[awatcher]\n{field}=0")).unwrap();
+            assert!(validate_polling(&file).is_err());
+        }
+        assert!(validate_polling(&FileConfig::default()).is_ok());
+    }
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
