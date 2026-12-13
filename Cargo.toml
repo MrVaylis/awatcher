@@ -11,6 +11,11 @@ repository = "https://github.com/2e3s/awatcher"
 name = "awatcher"
 path = "src/main.rs"
 
+[[bench]]
+name = "collector_supervision"
+path = "benches/collector_supervision.rs"
+harness = false
+
 [workspace.package]
 version = "0.4.0"
 

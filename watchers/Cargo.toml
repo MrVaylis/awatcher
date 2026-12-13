@@ -9,6 +9,11 @@ name = "watchers"
 crate-type = ["lib"]
 path = "src/lib.rs"
 
+[[bench]]
+name = "lifecycle"
+path = "benches/lifecycle.rs"
+harness = false
+
 [dev-dependencies]
 rstest = "0.26.1"
 tempfile = "3.13.0"
