@@ -11,6 +11,8 @@ use watchers::CollectorExit;
 #[path = "../src/watchers/idle.rs"]
 mod idle;
 #[cfg(target_os = "linux")]
+// Custom harness компилирует cfg(test)-вспомогательные типы, но не запускает unit-тесты.
+#[allow(dead_code, unused_imports)]
 #[path = "../src/watchers/lifecycle.rs"]
 mod lifecycle;
 

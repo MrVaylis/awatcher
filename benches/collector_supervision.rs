@@ -5,6 +5,8 @@
 #[macro_use]
 extern crate log;
 #[cfg(target_os = "linux")]
+// Custom harness компилирует cfg(test)-вспомогательные типы, но не запускает unit-тесты.
+#[allow(dead_code, unused_imports)]
 #[path = "../src/collectors.rs"]
 mod collectors;
 #[cfg(target_os = "linux")]
