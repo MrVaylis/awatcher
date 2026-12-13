@@ -225,6 +225,15 @@ mod tests {
     };
     use tokio::time::Instant;
 
+    fn assert_virtual_time(actual: Duration, expected: Duration) {
+        // Таймеры Tokio имеют миллисекундное разрешение. Допуск учитывает
+        // накопленное округление и не скрывает ошибочные задержки.
+        assert!(
+            actual >= expected && actual <= expected + Duration::from_millis(10),
+            "expected {expected:?}, got {actual:?}"
+        );
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Event {
         Open(usize, bool),
@@ -256,12 +265,40 @@ mod tests {
         count: usize,
         steps: VecDeque<(Event, Outcome)>,
         trace: Vec<(Event, Duration)>,
+        built: Vec<usize>,
+        dropped_at_close: Vec<usize>,
         start: Instant,
         stop: watch::Sender<bool>,
         dropped: Arc<AtomicUsize>,
+        live_backends: Arc<AtomicUsize>,
+    }
+
+    struct FakeBackend {
+        index: usize,
+        live: Arc<AtomicUsize>,
+    }
+
+    impl Drop for FakeBackend {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     impl Fake {
+        fn new(count: usize, steps: &[(Event, Outcome)], stop: watch::Sender<bool>) -> Self {
+            Self {
+                count,
+                steps: steps.iter().copied().collect(),
+                trace: Vec::new(),
+                built: Vec::new(),
+                dropped_at_close: Vec::new(),
+                start: Instant::now(),
+                stop,
+                dropped: Arc::new(AtomicUsize::new(0)),
+                live_backends: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
         async fn act(&mut self, event: Event) -> anyhow::Result<bool> {
             let (expected, outcome) = self.steps.pop_front().expect("unexpected operation");
             assert_eq!(event, expected);
@@ -283,40 +320,49 @@ mod tests {
 
     #[async_trait]
     impl Driver for Fake {
-        type Backend = usize;
-        type Sample = ();
+        type Backend = FakeBackend;
+        type Sample = usize;
         fn candidates(&self) -> usize {
             self.count
         }
-        fn build(&mut self, index: usize) -> usize {
-            index
+        fn build(&mut self, index: usize) -> FakeBackend {
+            assert_eq!(
+                self.live_backends.fetch_add(1, Ordering::SeqCst),
+                0,
+                "replacement built before previous backend was dropped"
+            );
+            self.built.push(index);
+            FakeBackend {
+                index,
+                live: self.live_backends.clone(),
+            }
         }
-        async fn open(&mut self, backend: &mut usize, recovering: bool) -> anyhow::Result<()> {
-            self.act(Open(*backend, recovering)).await.map(|_| ())
+        async fn open(
+            &mut self,
+            backend: &mut FakeBackend,
+            recovering: bool,
+        ) -> anyhow::Result<()> {
+            self.act(Open(backend.index, recovering)).await.map(|_| ())
         }
-        async fn capture(&mut self, backend: &mut usize) -> anyhow::Result<Option<()>> {
-            self.act(Capture(*backend))
-                .await
-                .map(|sample| sample.then_some(()))
+        async fn capture(&mut self, backend: &mut FakeBackend) -> anyhow::Result<Option<usize>> {
+            let sample = self.act(Capture(backend.index)).await?;
+            Ok(sample.then_some(self.trace.len()))
         }
-        async fn publish(&mut self, _: ()) -> anyhow::Result<()> {
+        async fn publish(&mut self, sample: usize) -> anyhow::Result<()> {
+            assert!(matches!(self.trace.last(), Some((Capture(_), _))));
+            assert_eq!(sample, self.trace.len(), "stale or duplicated sample");
             self.act(Publish).await.map(|_| ())
         }
-        async fn close(&mut self, backend: usize) -> anyhow::Result<()> {
-            self.act(Close(backend)).await.map(|_| ())
+        async fn close(&mut self, backend: FakeBackend) -> anyhow::Result<()> {
+            self.dropped_at_close
+                .push(self.dropped.load(Ordering::SeqCst));
+            self.act(Close(backend.index)).await.map(|_| ())
         }
     }
 
     async fn case(count: usize, steps: &[(Event, Outcome)], expected: CollectorExit) -> Fake {
         let (stop, rx) = watch::channel(false);
-        let mut fake = Fake {
-            count,
-            steps: steps.iter().copied().collect(),
-            trace: Vec::new(),
-            start: Instant::now(),
-            stop,
-            dropped: Arc::new(AtomicUsize::new(0)),
-        };
+        let mut fake = Fake::new(count, steps, stop);
         let mut policy = Policy::new(Duration::from_secs(2));
         policy.open_timeout = Duration::from_secs(3);
         policy.publish_timeout = Duration::from_secs(3);
@@ -326,9 +372,21 @@ mod tests {
             .await
             .expect("test deadline");
         assert_eq!(result, expected);
+        assert_eq!(fake.live_backends.load(Ordering::SeqCst), 0);
         assert!(
             fake.steps.is_empty(),
             "expected operations were not executed"
+        );
+        let expected_builds: Vec<_> = steps
+            .iter()
+            .filter_map(|(event, _)| match event {
+                Open(index, _) => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fake.built, expected_builds,
+            "unexpected backend construction"
         );
         fake
     }
@@ -347,7 +405,8 @@ mod tests {
         )
         .await;
         assert_eq!(fake.dropped.load(Ordering::SeqCst), 1);
-        assert_eq!(fake.trace[3].1, Duration::from_secs(3));
+        assert_virtual_time(fake.trace[3].1, Duration::from_secs(3));
+        assert_eq!(fake.dropped_at_close, [0, 1]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -367,7 +426,7 @@ mod tests {
             CollectorExit::Shutdown,
         )
         .await;
-        assert_eq!(fake.trace[5].1 - fake.trace[4].1, Duration::from_secs(1));
+        assert_virtual_time(fake.trace[5].1 - fake.trace[4].1, Duration::from_secs(1));
         assert_eq!(fake.dropped.load(Ordering::SeqCst), 1);
     }
 
@@ -386,13 +445,14 @@ mod tests {
             CollectorExit::Shutdown,
         )
         .await;
-        assert_eq!(fake.trace[2].1, Duration::from_secs(2));
+        assert_virtual_time(fake.trace[2].1, Duration::from_secs(2));
         assert_eq!(fake.dropped.load(Ordering::SeqCst), 2);
+        assert_eq!(fake.dropped_at_close, [1, 2]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn no_data_resets_capture_failures_and_publish_errors_do_not_switch() {
-        case(
+        let fake = case(
             2,
             &[
                 (Open(0, false), Success),
@@ -405,12 +465,51 @@ mod tests {
                 (Publish, Fail),
                 (Capture(0), Success),
                 (Publish, Pending),
+                (Capture(0), Success),
+                (Publish, Fail),
+                (Capture(0), Success),
+                (Publish, Pending),
+                (Capture(0), Fail),
+                (Capture(0), Fail),
+                (Capture(0), Success),
+                (Publish, Success),
                 (Capture(0), Stop),
                 (Close(0), Success),
             ],
             CollectorExit::Shutdown,
         )
         .await;
+        for pair in fake.trace.windows(2) {
+            if matches!(pair[0].0, Capture(0)) && pair[1].0 == Publish {
+                assert_eq!(pair[0].1, pair[1].1);
+            }
+        }
+        assert_eq!(fake.dropped_at_close, [3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn publish_timeout_does_not_consume_capture_failure_budget_or_retry_sample() {
+        let fake = case(
+            2,
+            &[
+                (Open(0, false), Success),
+                (Capture(0), Fail),
+                (Capture(0), Fail),
+                (Capture(0), Success),
+                (Publish, Pending),
+                (Capture(0), Fail),
+                (Capture(0), Fail),
+                (Capture(0), Fail),
+                (Close(0), Success),
+                (Open(1, true), Success),
+                (Capture(1), Stop),
+                (Close(1), Success),
+            ],
+            CollectorExit::Shutdown,
+        )
+        .await;
+        assert_virtual_time(fake.trace[5].1 - fake.trace[4].1, Duration::from_secs(5));
+        assert_eq!(fake.dropped_at_close, [1, 2]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -439,7 +538,65 @@ mod tests {
             .iter()
             .filter_map(|(event, time)| matches!(event, Open(_, true)).then_some(*time))
             .collect();
-        assert_eq!(times, [3, 5, 9, 13].map(Duration::from_secs));
+        assert_eq!(times.len(), 4);
+        for (actual, expected) in times.into_iter().zip([3, 5, 9, 13]) {
+            assert_virtual_time(actual, Duration::from_secs(expected));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_capture_resets_backoff_after_degraded_recovery() {
+        let fake = case(
+            1,
+            &[
+                (Open(0, false), Success),
+                (Capture(0), Pending),
+                (Close(0), Success),
+                (Open(0, true), Fail),
+                (Close(0), Success),
+                (Open(0, true), Success),
+                (Capture(0), NoData),
+                (Capture(0), Pending),
+                (Close(0), Success),
+                (Open(0, true), Success),
+                (Capture(0), Stop),
+                (Close(0), Success),
+            ],
+            CollectorExit::Shutdown,
+        )
+        .await;
+        let times: Vec<_> = fake
+            .trace
+            .iter()
+            .filter_map(|(event, time)| matches!(event, Open(_, true)).then_some(*time))
+            .collect();
+        assert_eq!(times.len(), 3);
+        for (actual, expected) in times.into_iter().zip([3, 5, 10]) {
+            assert_virtual_time(actual, Duration::from_secs(expected));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_fallback_and_recovery_rotate_through_all_candidates() {
+        let fake = case(
+            3,
+            &[
+                (Open(0, false), Fail),
+                (Close(0), Success),
+                (Open(1, false), Success),
+                (Capture(1), Pending),
+                (Close(1), Success),
+                (Open(2, true), Fail),
+                (Close(2), Success),
+                (Open(0, true), Success),
+                (Capture(0), Stop),
+                (Close(0), Success),
+            ],
+            CollectorExit::Shutdown,
+        )
+        .await;
+        assert_eq!(fake.built, [0, 1, 2, 0]);
+        assert_eq!(fake.dropped_at_close, [0, 1, 1, 2]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -451,6 +608,7 @@ mod tests {
         )
         .await;
         assert_eq!(fake.dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.dropped_at_close, [1]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -467,12 +625,13 @@ mod tests {
         )
         .await;
         assert_eq!(fake.dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.dropped_at_close, [1]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn close_failure_and_close_timeout_never_start_replacement() {
         for outcome in [Fail, Pending] {
-            case(
+            let fake = case(
                 2,
                 &[
                     (Open(0, false), Success),
@@ -482,54 +641,136 @@ mod tests {
                 CollectorExit::CleanupFailed,
             )
             .await;
+            assert_eq!(fake.dropped_at_close, [1]);
+            let expected = if matches!(outcome, Pending) { 4 } else { 2 };
+            assert_virtual_time(fake.start.elapsed(), Duration::from_secs(expected));
+            assert_eq!(
+                fake.dropped.load(Ordering::SeqCst),
+                if matches!(outcome, Pending) { 2 } else { 1 }
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cleanup_failure_is_terminal_during_partial_open_and_shutdown() {
+        for opening in [Fail, Pending, Stop] {
+            for closing in [Fail, Pending] {
+                let fake = case(
+                    2,
+                    &[(Open(0, false), opening), (Close(0), closing)],
+                    CollectorExit::CleanupFailed,
+                )
+                .await;
+                assert_eq!(
+                    fake.dropped_at_close,
+                    [if matches!(opening, Pending | Stop) {
+                        1
+                    } else {
+                        0
+                    }]
+                );
+            }
+        }
+        for closing in [Fail, Pending] {
+            let fake = case(
+                2,
+                &[
+                    (Open(0, false), Success),
+                    (Capture(0), Stop),
+                    (Close(0), closing),
+                ],
+                CollectorExit::CleanupFailed,
+            )
+            .await;
+            assert_eq!(fake.dropped_at_close, [1]);
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn invalid_policy_and_missing_candidates_do_not_open() {
         case(0, &[], CollectorExit::NoUsableBackendAtStartup).await;
-        let (stop, rx) = watch::channel(false);
-        let mut fake = Fake {
-            count: 1,
-            steps: VecDeque::new(),
-            trace: Vec::new(),
-            start: Instant::now(),
-            stop,
-            dropped: Arc::new(AtomicUsize::new(0)),
-        };
-        assert_eq!(
-            run(&mut fake, rx, Policy::new(Duration::ZERO)).await,
-            CollectorExit::UnexpectedStop
-        );
-        assert!(fake.trace.is_empty());
+        let valid = Policy::new(Duration::from_secs(2));
+        for policy in [
+            Policy {
+                poll: Duration::ZERO,
+                ..valid
+            },
+            Policy {
+                open_timeout: Duration::ZERO,
+                ..valid
+            },
+            Policy {
+                capture_timeout: Duration::ZERO,
+                ..valid
+            },
+            Policy {
+                publish_timeout: Duration::ZERO,
+                ..valid
+            },
+            Policy {
+                close_timeout: Duration::ZERO,
+                ..valid
+            },
+            Policy {
+                retry_min: Duration::ZERO,
+                ..valid
+            },
+            Policy {
+                retry_max: Duration::ZERO,
+                ..valid
+            },
+            Policy {
+                retry_min: Duration::from_secs(3),
+                retry_max: Duration::from_secs(2),
+                ..valid
+            },
+            Policy {
+                failure_limit: 0,
+                ..valid
+            },
+        ] {
+            let (stop, rx) = watch::channel(false);
+            let mut fake = Fake::new(1, &[], stop);
+            assert_eq!(
+                run(&mut fake, rx, policy).await,
+                CollectorExit::UnexpectedStop
+            );
+            assert!(fake.trace.is_empty());
+            assert!(fake.built.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn already_stopped_or_closed_signal_does_not_construct_backend() {
+        let (stop, rx) = watch::channel(true);
+        let mut fake = Fake::new(1, &[], stop);
+        let policy = Policy::new(Duration::from_secs(2));
+        assert_eq!(run(&mut fake, rx, policy).await, CollectorExit::Shutdown);
+        assert!(fake.built.is_empty());
+        let (sender, rx) = watch::channel(false);
+        drop(sender);
+        assert_eq!(run(&mut fake, rx, policy).await, CollectorExit::Shutdown);
+        assert!(fake.built.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
     async fn stop_interrupts_poll_sleep_and_recovery_backoff() {
         for recovering in [false, true] {
             let (stop, rx) = watch::channel(false);
-            let mut fake = Fake {
-                count: 2,
-                steps: if recovering {
-                    [
-                        (Open(0, false), Success),
-                        (Capture(0), Pending),
-                        (Close(0), Success),
-                    ]
-                    .into()
-                } else {
-                    [
-                        (Open(0, false), Success),
-                        (Capture(0), NoData),
-                        (Close(0), Success),
-                    ]
-                    .into()
-                },
-                trace: Vec::new(),
-                start: Instant::now(),
-                stop: stop.clone(),
-                dropped: Arc::new(AtomicUsize::new(0)),
+            let steps = if recovering {
+                [
+                    (Open(0, false), Success),
+                    (Capture(0), Pending),
+                    (Close(0), Success),
+                ]
+            } else {
+                [
+                    (Open(0, false), Success),
+                    (Capture(0), NoData),
+                    (Close(0), Success),
+                ]
             };
+            let mut fake = Fake::new(2, &steps, stop.clone());
             let stop_at = Duration::from_millis(if recovering { 2500 } else { 500 });
             let (exit, ()) = tokio::join!(
                 run(&mut fake, rx, Policy::new(Duration::from_secs(2))),
@@ -540,7 +781,8 @@ mod tests {
             );
             assert_eq!(exit, CollectorExit::Shutdown);
             assert!(fake.steps.is_empty());
-            assert_eq!(fake.start.elapsed(), stop_at);
+            assert_virtual_time(fake.start.elapsed(), stop_at);
+            assert_eq!(fake.live_backends.load(Ordering::SeqCst), 0);
         }
     }
 }

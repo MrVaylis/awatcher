@@ -281,47 +281,111 @@ mod tests {
     use std::sync::Mutex;
     use tempfile::tempdir;
 
+    fn polling_matches(path: &Path, overrides: &[&str]) -> ArgMatches {
+        let mut args = vec!["test", "--config", path.to_str().unwrap()];
+        args.extend_from_slice(overrides);
+        Command::new("test")
+            .arg(
+                Arg::new("config")
+                    .long("config")
+                    .value_parser(value_parser!(PathBuf)),
+            )
+            .arg(
+                Arg::new("poll-time-idle")
+                    .long("poll-time-idle")
+                    .value_parser(value_parser!(u32))
+                    .default_value(defaults::poll_time_idle_seconds().to_string()),
+            )
+            .arg(
+                Arg::new("poll-time-window")
+                    .long("poll-time-window")
+                    .value_parser(value_parser!(u32))
+                    .default_value(defaults::poll_time_window_seconds().to_string()),
+            )
+            .arg(
+                Arg::new("idle-timeout")
+                    .long("idle-timeout")
+                    .value_parser(value_parser!(u32)),
+            )
+            .arg(
+                Arg::new("port")
+                    .long("port")
+                    .value_parser(value_parser!(u16)),
+            )
+            .arg(
+                Arg::new("host")
+                    .long("host")
+                    .value_parser(value_parser!(String)),
+            )
+            .try_get_matches_from(args)
+            .unwrap()
+    }
+
     #[test]
-    fn merged_polling_rejects_zero() {
-        for (argument, field) in [
-            ("poll-time-idle", "poll-time-idle-seconds"),
-            ("poll-time-window", "poll-time-window-seconds"),
+    fn merged_polling_rejects_zero_and_respects_explicit_overrides() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let good = "[awatcher]\npoll-time-idle-seconds=7\npoll-time-window-seconds=11\n";
+        for (argument, field, expected) in [
+            (
+                "--poll-time-idle",
+                "poll-time-idle-seconds",
+                "poll-time-idle must be positive",
+            ),
+            (
+                "--poll-time-window",
+                "poll-time-window-seconds",
+                "poll-time-window must be positive",
+            ),
         ] {
-            let matches = Command::new("test")
-                .arg(
-                    Arg::new("poll-time-idle")
-                        .long("poll-time-idle")
-                        .value_parser(value_parser!(u32)),
-                )
-                .arg(
-                    Arg::new("poll-time-window")
-                        .long("poll-time-window")
-                        .value_parser(value_parser!(u32)),
-                )
-                .arg(
-                    Arg::new("idle-timeout")
-                        .long("idle-timeout")
-                        .value_parser(value_parser!(u32)),
-                )
-                .arg(
-                    Arg::new("port")
-                        .long("port")
-                        .value_parser(value_parser!(u16)),
-                )
-                .arg(
-                    Arg::new("host")
-                        .long("host")
-                        .value_parser(value_parser!(String)),
-                )
-                .try_get_matches_from(["test", &format!("--{argument}"), "0"])
-                .unwrap();
-            let mut cli = FileConfig::default();
-            merge_cli(&mut cli, &matches);
-            assert!(validate_polling(&cli).is_err());
-            let file: FileConfig = toml::from_str(&format!("[awatcher]\n{field}=0")).unwrap();
-            assert!(validate_polling(&file).is_err());
+            std::fs::write(&path, good).unwrap();
+            let error = new_with_cli(&polling_matches(&path, &[argument, "0"]))
+                .err()
+                .expect("explicit CLI zero must be rejected");
+            assert_eq!(error.to_string(), expected);
+
+            std::fs::write(&path, format!("[awatcher]\n{field}=0\n")).unwrap();
+            let error = new_with_cli(&polling_matches(&path, &[]))
+                .err()
+                .expect("TOML zero must survive CLI defaults and be rejected");
+            assert_eq!(error.to_string(), expected);
+
+            let repaired = new_with_cli(&polling_matches(&path, &[argument, "1"])).unwrap();
+            let actual = if argument == "--poll-time-idle" {
+                repaired.client.poll_time_idle_seconds
+            } else {
+                repaired.client.poll_time_window_seconds
+            };
+            assert_eq!(actual, 1, "validate only after applying CLI overrides");
         }
-        assert!(validate_polling(&FileConfig::default()).is_ok());
+        std::fs::write(
+            &path,
+            "[awatcher]\npoll-time-idle-seconds=0\npoll-time-window-seconds=0\n",
+        )
+        .unwrap();
+        let error = new_with_cli(&polling_matches(&path, &["--poll-time-idle", "1"]))
+            .err()
+            .expect("repairing idle alone must not accept an invalid window interval");
+        assert_eq!(error.to_string(), "poll-time-window must be positive");
+        std::fs::write(&path, good).unwrap();
+        let parsed = new_with_cli(&polling_matches(&path, &[])).unwrap();
+        assert_eq!(
+            (
+                parsed.client.poll_time_idle_seconds,
+                parsed.client.poll_time_window_seconds
+            ),
+            (7, 11)
+        );
+        std::fs::write(&path, "[awatcher]\n").unwrap();
+        let defaults = new_with_cli(&polling_matches(&path, &[])).unwrap();
+        assert_eq!(
+            defaults.client.poll_time_idle_seconds,
+            defaults::poll_time_idle_seconds()
+        );
+        assert_eq!(
+            defaults.client.poll_time_window_seconds,
+            defaults::poll_time_window_seconds()
+        );
     }
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());

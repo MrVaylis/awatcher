@@ -194,6 +194,23 @@ mod tests {
             }
             Status::Active { .. } => panic!("expected idle status"),
         }
+        // Последующие наблюдения ограничены моментом восстановления,
+        // но реальный переход после восстановления должен быть видимым.
+        assert!(matches!(
+            tracker.get_with_last_input(now + Duration::seconds(4), 302).unwrap(),
+            Status::Idle { changed: false, last_input_time, duration }
+                if last_input_time == now && duration == Duration::seconds(4)
+        ));
+        assert!(matches!(
+            tracker.get_with_last_input(now + Duration::seconds(5), 1).unwrap(),
+            Status::Active { changed: true, last_input_time }
+                if last_input_time == now + Duration::seconds(4)
+        ));
+        assert!(matches!(
+            tracker.get_with_last_input(now + Duration::seconds(6), 2).unwrap(),
+            Status::Active { changed: false, last_input_time }
+                if last_input_time == now + Duration::seconds(4)
+        ));
     }
 
     #[test]
@@ -211,11 +228,41 @@ mod tests {
         );
         let mut tracker = Tracker::new(now, Duration::seconds(60));
         tracker.recovered(now);
+        assert!(tracker
+            .get_observed_reactive(now + Duration::seconds(59))
+            .unwrap()
+            .is_none());
         assert!(matches!(
             tracker
                 .get_observed_reactive(now + Duration::seconds(60))
                 .unwrap(),
-            Some(Status::Active { changed: false, .. })
+            Some(Status::Active { changed: false, last_input_time }) if last_input_time == now
+        ));
+        tracker.mark_idle(now + Duration::seconds(61));
+        assert!(matches!(
+            tracker.get_observed_reactive(now + Duration::seconds(61)).unwrap(),
+            Some(Status::Idle { changed: true, last_input_time, duration })
+                if last_input_time == now && duration == Duration::seconds(61)
+        ));
+    }
+
+    #[test]
+    fn recovered_reactive_active_event_releases_gate_without_synthetic_transition() {
+        let now = Utc.with_ymd_and_hms(2021, 3, 1, 13, 30, 0).unwrap();
+        let mut tracker = Tracker::new(now, Duration::seconds(60));
+        tracker.recovered(now);
+        let active = now + Duration::seconds(3);
+        tracker.mark_not_idle(active);
+        assert!(matches!(
+            tracker.get_observed_reactive(active).unwrap(),
+            Some(Status::Active { changed: false, last_input_time }) if last_input_time == active
+        ));
+        let idle = active + Duration::seconds(60);
+        tracker.mark_idle(idle);
+        assert!(matches!(
+            tracker.get_observed_reactive(idle).unwrap(),
+            Some(Status::Idle { changed: true, last_input_time, duration })
+                if last_input_time == active && duration == Duration::seconds(60)
         ));
     }
 

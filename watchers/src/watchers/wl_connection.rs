@@ -228,41 +228,114 @@ mod tests {
         time::Duration,
     };
 
+    fn read_sync_request(peer: &mut StdUnixStream) -> u32 {
+        let mut request = [0u8; 12];
+        peer.read_exact(&mut request).unwrap();
+        assert_eq!(u32::from_ne_bytes(request[0..4].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_ne_bytes(request[4..8].try_into().unwrap()),
+            12 << 16
+        );
+        u32::from_ne_bytes(request[8..12].try_into().unwrap())
+    }
+
+    fn reply_to_sync(peer: &mut StdUnixStream, callback: u32) {
+        // wl_callback.done, затем wl_display.delete_id.
+        let response = [callback, 12 << 16, 0, 1, (12 << 16) | 1, callback];
+        for value in response {
+            peer.write_all(&value.to_ne_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn removal_of_bound_global_is_backend_failure() {
+        let (socket, _peer) = StdUnixStream::pair().unwrap();
+        let connection = Connection::from_socket(socket).unwrap();
+        let queue = connection.new_event_queue::<RegistryState>();
+        let handle = queue.handle();
+        let registry = connection.display().get_registry(&handle, ());
+        let mut state = RegistryState::default();
+        for name in [7, 8] {
+            <RegistryState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+                &mut state,
+                &registry,
+                wl_registry::Event::Global {
+                    name,
+                    interface: "synthetic_global".into(),
+                    version: 1,
+                },
+                &(),
+                &connection,
+                &handle,
+            );
+        }
+        let mut globals = GlobalList {
+            registry,
+            queue,
+            state,
+            bound: RefCell::new(vec![7]),
+        };
+        <RegistryState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+            &mut globals.state,
+            &globals.registry,
+            wl_registry::Event::GlobalRemove { name: 8 },
+            &(),
+            &connection,
+            &handle,
+        );
+        globals.update().unwrap();
+        <RegistryState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+            &mut globals.state,
+            &globals.registry,
+            wl_registry::Event::GlobalRemove { name: 7 },
+            &(),
+            &connection,
+            &handle,
+        );
+        assert_eq!(
+            globals.update().unwrap_err().to_string(),
+            "A bound Wayland global was removed"
+        );
+    }
+
     #[tokio::test]
     async fn stalled_wayland_roundtrip_does_not_block_runtime() {
-        let (socket, _peer) = StdUnixStream::pair().unwrap();
+        let (socket, mut peer) = StdUnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let callback = read_sync_request(&mut peer);
+            seen_tx.send(callback).unwrap();
+            // Независимый watchdog закрывает синтетический сокет и освобождает
+            // чтение даже при регрессии блокирующего roundtrip.
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
         let connection = Connection::from_socket(socket).unwrap();
         let fd =
             AsyncFd::new(connection.backend().poll_fd().try_clone_to_owned().unwrap()).unwrap();
         let mut queue = connection.new_event_queue::<RegistryState>();
         let mut state = RegistryState::default();
-        let result = tokio::time::timeout(
-            Duration::from_millis(30),
-            roundtrip_async(&connection, &fd, &mut queue, &mut state),
-        )
-        .await;
-        assert!(result.is_err());
+        let mut operation = Box::pin(roundtrip_async(&connection, &fd, &mut queue, &mut state));
+        tokio::select! {
+            result = &mut operation => panic!("roundtrip completed without callback: {result:?}"),
+            seen = seen_rx => { assert_ne!(seen.unwrap(), 0); }
+        }
+        let result = tokio::time::timeout(Duration::from_millis(100), operation).await;
+        drop(release_tx);
+        server.join().unwrap();
+        assert!(result.is_err(), "expected deadline, got {result:?}");
     }
 
     #[tokio::test]
     async fn synthetic_wayland_sync_callback_completes() {
         let (socket, mut peer) = StdUnixStream::pair().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        peer.set_write_timeout(Some(Duration::from_secs(1)))
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let server = std::thread::spawn(move || {
-            let mut request = [0u8; 12];
-            peer.read_exact(&mut request).unwrap();
-            let object_id = u32::from_ne_bytes(request[0..4].try_into().unwrap());
-            let header = u32::from_ne_bytes(request[4..8].try_into().unwrap());
-            let callback = u32::from_ne_bytes(request[8..12].try_into().unwrap());
-            assert_eq!(object_id, 1);
-            assert_eq!(header, 12 << 16);
-            // wl_callback.done, followed by wl_display.delete_id.
-            let response = [callback, 12 << 16, 0, 1, (12 << 16) | 1, callback];
-            for value in response {
-                peer.write_all(&value.to_ne_bytes()).unwrap();
-            }
+            let callback = read_sync_request(&mut peer);
+            reply_to_sync(&mut peer, callback);
             peer
         });
         let connection = Connection::from_socket(socket).unwrap();
@@ -271,12 +344,37 @@ mod tests {
         let mut queue = connection.new_event_queue::<RegistryState>();
         let mut state = RegistryState::default();
         let result = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(5),
             roundtrip_async(&connection, &fd, &mut queue, &mut state),
         )
         .await;
         let _peer = server.join().unwrap();
         result.expect("synthetic roundtrip deadline").unwrap();
+    }
+
+    #[tokio::test]
+    async fn synthetic_wayland_peer_disconnect_is_an_error_not_a_timeout() {
+        let (socket, mut peer) = StdUnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let server = std::thread::spawn(move || {
+            read_sync_request(&mut peer);
+            drop(peer);
+        });
+        let connection = Connection::from_socket(socket).unwrap();
+        let fd =
+            AsyncFd::new(connection.backend().poll_fd().try_clone_to_owned().unwrap()).unwrap();
+        let mut queue = connection.new_event_queue::<RegistryState>();
+        let mut state = RegistryState::default();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            roundtrip_async(&connection, &fd, &mut queue, &mut state),
+        )
+        .await;
+        server.join().unwrap();
+        assert!(
+            matches!(result, Ok(Err(_))),
+            "expected backend disconnect, got {result:?}"
+        );
     }
 }
 

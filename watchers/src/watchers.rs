@@ -236,3 +236,78 @@ pub async fn run_first_supported(
     };
     lifecycle::run(&mut driver, stop, Policy::new(poll)).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_config() -> Config {
+        Config {
+            port: 5600,
+            host: "127.0.0.1".into(),
+            api_key: None,
+            idle_timeout: chrono::Duration::seconds(60),
+            poll_time_idle: chrono::Duration::seconds(3),
+            poll_time_window: chrono::Duration::seconds(7),
+            no_server: true,
+            filters: Vec::new(),
+        }
+    }
+
+    struct FakeWatcher(bool);
+
+    #[async_trait]
+    impl Watcher for FakeWatcher {
+        async fn new(_: &Config) -> anyhow::Result<Self> {
+            Ok(Self(false))
+        }
+
+        async fn capture(&mut self) -> anyhow::Result<Option<Sample>> {
+            let title = if self.0 { "recovered" } else { "startup" };
+            Ok(Some(Sample::window("synthetic".into(), title.into())))
+        }
+
+        fn recovered(&mut self) {
+            self.0 = true;
+        }
+    }
+
+    #[tokio::test]
+    async fn simple_candidate_propagates_recovery_to_new_watcher() {
+        let config = synthetic_config();
+        for (recovering, expected) in [(false, "startup"), (true, "recovered")] {
+            let mut candidate = simple::<FakeWatcher>();
+            candidate.open(&config, recovering).await.unwrap();
+            assert!(matches!(candidate.capture().await.unwrap(),
+                Some(Sample::Window { app_id, title, extra: None })
+                    if app_id == "synthetic" && title == expected));
+            candidate.close().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn polling_period_is_selected_for_each_collector_independently() {
+        let mut config = synthetic_config();
+        assert_eq!(
+            WatcherType::Idle.sleep_time(&config).unwrap(),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            WatcherType::ActiveWindow.sleep_time(&config).unwrap(),
+            Duration::from_secs(7)
+        );
+        config.poll_time_idle = chrono::Duration::seconds(-1);
+        assert!(WatcherType::Idle.sleep_time(&config).is_err());
+        assert_eq!(
+            WatcherType::ActiveWindow.sleep_time(&config).unwrap(),
+            Duration::from_secs(7)
+        );
+        config.poll_time_idle = chrono::Duration::seconds(3);
+        config.poll_time_window = chrono::Duration::seconds(-1);
+        assert!(WatcherType::ActiveWindow.sleep_time(&config).is_err());
+        assert_eq!(
+            WatcherType::Idle.sleep_time(&config).unwrap(),
+            Duration::from_secs(3)
+        );
+    }
+}

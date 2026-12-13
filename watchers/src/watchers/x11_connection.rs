@@ -352,15 +352,24 @@ mod tests {
 
     #[test]
     fn stalled_socket_has_finite_deadline() {
-        let (socket, _peer) = UnixStream::pair().unwrap();
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            drop(peer);
+        });
         let deadline = Deadline::new();
         deadline.reset(Duration::from_millis(25));
         let started = Instant::now();
-        assert_eq!(
-            deadline.wait(&socket, PollFlags::IN).unwrap_err().kind(),
-            io::ErrorKind::TimedOut
+        let result = deadline.wait(&socket, PollFlags::IN);
+        let elapsed = started.elapsed();
+        drop(release);
+        watchdog.join().unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "deadline reached only after watchdog"
         );
-        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
@@ -369,6 +378,29 @@ mod tests {
         let deadline = Deadline::new();
         deadline.reset(Duration::from_secs(10));
         deadline.cancel();
-        assert!(deadline.wait(&socket, PollFlags::IN).is_err());
+        let error = deadline.wait(&socket, PollFlags::IN).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "X11 operation cancelled");
+        deadline.reset(Duration::from_secs(10));
+        assert_eq!(
+            deadline.check().unwrap_err().to_string(),
+            "X11 operation cancelled"
+        );
+    }
+
+    #[test]
+    fn deadline_distinguishes_ready_socket_from_expired_deadline() {
+        use std::io::Write;
+
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(&[1]).unwrap();
+        let deadline = Deadline::new();
+        deadline.reset(Duration::from_secs(5));
+        deadline.wait(&socket, PollFlags::IN).unwrap();
+        deadline.reset(Duration::ZERO);
+        assert_eq!(
+            deadline.wait(&socket, PollFlags::IN).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
     }
 }

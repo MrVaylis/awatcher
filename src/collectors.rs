@@ -116,6 +116,8 @@ mod tests {
     enum Failure {
         Missing,
         Unexpected,
+        Cleanup,
+        Shutdown,
         Panic,
         Cancel,
     }
@@ -131,6 +133,8 @@ mod tests {
             match failure {
                 Failure::Missing => CollectorExit::NoUsableBackendAtStartup,
                 Failure::Unexpected => CollectorExit::UnexpectedStop,
+                Failure::Cleanup => CollectorExit::CleanupFailed,
+                Failure::Shutdown => CollectorExit::Shutdown,
                 Failure::Panic => panic!("synthetic panic"),
                 Failure::Cancel => pending::<CollectorExit>().await,
             }
@@ -155,9 +159,26 @@ mod tests {
             () = sleep(Duration::from_millis(3500)) => {}
         }
         assert_eq!(group.tasks.len(), 1);
+        assert_eq!(group.kinds.len(), 1);
+        assert_eq!(group.kinds.values().next(), Some(&second));
+        assert_eq!(
+            group.unavailable,
+            if matches!(failure, Failure::Missing) {
+                1
+            } else {
+                0
+            }
+        );
+        assert_eq!(group.failed, !matches!(failure, Failure::Missing));
         assert!(ticks.load(Ordering::SeqCst) >= 3);
         let result = group.stop(&stop, Duration::from_secs(5)).await;
         assert_eq!(result.is_ok(), matches!(failure, Failure::Missing));
+        if !matches!(failure, Failure::Missing) {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Collector lifecycle reported a failure"
+            );
+        }
         assert!(group.tasks.is_empty());
         assert!(group.kinds.is_empty());
     }
@@ -206,6 +227,34 @@ mod tests {
         sibling_survives(Failure::Unexpected, WatcherType::ActiveWindow).await;
     }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cleanup_failure_and_unsolicited_shutdown_are_not_normal_exit() {
+        for failure in [Failure::Cleanup, Failure::Shutdown] {
+            for kind in [WatcherType::Idle, WatcherType::ActiveWindow] {
+                sibling_survives(failure, kind).await;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn mixed_startup_unavailable_and_failure_is_not_both_unavailable() {
+        let mut group = Collectors::new();
+        group.spawn(WatcherType::Idle, async {
+            CollectorExit::NoUsableBackendAtStartup
+        });
+        group.spawn(WatcherType::ActiveWindow, async {
+            CollectorExit::CleanupFailed
+        });
+        assert_eq!(
+            group.wait().await.unwrap_err().to_string(),
+            "All collectors have terminated"
+        );
+        assert_eq!(group.unavailable, 1);
+        assert!(group.failed);
+        assert!(group.tasks.is_empty());
+        assert!(group.kinds.is_empty());
+    }
+
     struct DropProbe(Arc<AtomicUsize>);
     impl Drop for DropProbe {
         fn drop(&mut self) {
@@ -239,8 +288,21 @@ mod tests {
             for barrier in started {
                 barrier.await.unwrap();
             }
+            assert_eq!(dropped.load(Ordering::SeqCst), 0);
+            let started = tokio::time::Instant::now();
             let result = group.stop(&stop, Duration::from_secs(5)).await;
             assert_eq!(result.is_ok(), cooperative);
+            if cooperative {
+                assert_eq!(started.elapsed(), Duration::ZERO);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Collector shutdown required abort"
+                );
+                assert!(started.elapsed() >= Duration::from_secs(5));
+                assert!(started.elapsed() <= Duration::from_millis(5005));
+            }
+            assert!(*stop.borrow());
             assert_eq!(dropped.load(Ordering::SeqCst), 2);
             assert!(group.tasks.is_empty());
             assert!(group.kinds.is_empty());

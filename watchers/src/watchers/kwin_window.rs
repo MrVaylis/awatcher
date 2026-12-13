@@ -301,3 +301,43 @@ impl Candidate for KWinCandidate {
         cleanup.and(connection)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn no_active_window_notification_clears_previous_sample() {
+        let active_window = Arc::new(Mutex::new(None));
+        let mut interface = ActiveWindowInterface {
+            active_window: active_window.clone(),
+        };
+        interface
+            .notify_active_window(
+                "synthetic title".into(),
+                "synthetic app".into(),
+                "synthetic instance".into(),
+            )
+            .await;
+        {
+            let window = active_window.lock().await;
+            let window = window.as_ref().unwrap();
+            assert_eq!(window.caption, "synthetic title");
+            assert_eq!(window.resource_class, "synthetic app");
+        }
+        interface
+            .notify_active_window(String::new(), String::new(), String::new())
+            .await;
+        assert!(active_window.lock().await.is_none());
+        interface
+            .notify_active_window("next title".into(), "next app".into(), String::new())
+            .await;
+        let window = active_window.lock().await;
+        assert_eq!(window.as_ref().unwrap().caption, "next title");
+    }
+
+    #[tokio::test]
+    async fn unopened_candidate_can_be_closed_without_session_bus() {
+        candidate().close().await.unwrap();
+    }
+}

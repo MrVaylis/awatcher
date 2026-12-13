@@ -192,8 +192,10 @@ mod tests {
         let deadline = Deadline::new();
         let stopped = Arc::new(AtomicBool::new(false));
         let marker = stopped.clone();
+        let (ready, started) = oneshot::channel();
         let (request, requests) = mpsc::channel::<oneshot::Sender<Capture>>();
         let thread = thread::spawn(move || {
+            ready.send(()).unwrap();
             assert!(requests.recv().is_err());
             marker.store(true, Ordering::Release);
         });
@@ -202,10 +204,30 @@ mod tests {
             request: Some(request),
             thread: Some(thread),
         };
-        tokio::time::timeout(Duration::from_secs(1), worker.join())
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!stopped.load(Ordering::Acquire));
+        tokio::time::timeout(Duration::from_secs(5), worker.join())
             .await
             .unwrap()
             .unwrap();
         assert!(stopped.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_worker_panic() {
+        let (request, _requests) = mpsc::channel::<oneshot::Sender<Capture>>();
+        let worker = Worker {
+            deadline: Deadline::new(),
+            request: Some(request),
+            thread: Some(thread::spawn(|| panic!("synthetic X11 worker panic"))),
+        };
+        let error = tokio::time::timeout(Duration::from_secs(5), worker.join())
+            .await
+            .expect("worker join deadline")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "X11 worker panicked");
     }
 }
