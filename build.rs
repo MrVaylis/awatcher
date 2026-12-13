@@ -1,12 +1,14 @@
 use image::Rgba;
-use std::{env, error::Error, fs::File, io::BufReader};
+use std::{env, error::Error, fs::File, io::BufReader, path::PathBuf};
 
 fn main() -> Result<(), Box<dyn Error>> {
     if env::var_os("CARGO_FEATURE_BUNDLE").is_some()
         && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
     {
+        println!("cargo:rerun-if-changed=src/bundle/logo.png");
         let argb32 = convert("src/bundle/logo.png")?;
-        std::fs::write("src/bundle/logo.argb32", argb32)?;
+        let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("Cargo did not set OUT_DIR")?);
+        std::fs::write(out_dir.join("logo.argb32"), argb32)?;
     }
 
     Ok(())

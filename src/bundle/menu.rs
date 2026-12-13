@@ -56,7 +56,7 @@ impl ksni::Tray for Tray {
         vec![ksni::Icon {
             width: 128,
             height: 128,
-            data: include_bytes!("./logo.argb32").to_vec(),
+            data: include_bytes!(concat!(env!("OUT_DIR"), "/logo.argb32")).to_vec(),
         }]
     }
 
