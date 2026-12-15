@@ -203,6 +203,9 @@ impl Driver for DesktopDriver {
             .candidate
             .open(&self.client.config, recovering)
             .await?;
+        if recovering {
+            self.client.mark_discontinuous(self.kind).await;
+        }
         info!("Selected {} watcher: {}", self.kind, backend.name);
         Ok(())
     }
