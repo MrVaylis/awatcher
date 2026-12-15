@@ -109,7 +109,7 @@ pub(crate) async fn run<D: Driver>(
         return CollectorExit::NoUsableBackendAtStartup;
     }
     let mut next = 0;
-    let mut ever_opened = false;
+    let mut recovering = false;
     let mut retry = policy.retry_min;
 
     loop {
@@ -119,7 +119,7 @@ pub(crate) async fn run<D: Driver>(
             let mut backend = driver.build(index);
             let opened = interruptible(
                 &mut stop,
-                timeout(policy.open_timeout, driver.open(&mut backend, ever_opened)),
+                timeout(policy.open_timeout, driver.open(&mut backend, recovering)),
             )
             .await;
             match opened {
@@ -144,17 +144,15 @@ pub(crate) async fn run<D: Driver>(
         }
 
         let Some((index, mut backend)) = selected else {
-            if !ever_opened {
-                return CollectorExit::NoUsableBackendAtStartup;
-            }
-            warn!("No usable backend during recovery");
+            warn!("No usable backend; retrying discovery in {retry:?}");
+            recovering = true;
             if interruptible(&mut stop, sleep(retry)).await.is_none() {
                 return CollectorExit::Shutdown;
             }
             retry = policy.grow(retry);
             continue;
         };
-        ever_opened = true;
+        recovering = true;
         next = (index + 1) % count;
         let mut failures = 0;
 
@@ -392,7 +390,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn exhausted_startup_closes_every_candidate() {
+    async fn exhausted_startup_closes_every_candidate_and_recovers() {
         let fake = case(
             2,
             &[
@@ -400,13 +398,60 @@ mod tests {
                 (Close(0), Success),
                 (Open(1, false), Pending),
                 (Close(1), Success),
+                (Open(0, true), Success),
+                (Capture(0), Stop),
+                (Close(0), Success),
             ],
-            CollectorExit::NoUsableBackendAtStartup,
+            CollectorExit::Shutdown,
         )
         .await;
-        assert_eq!(fake.dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.dropped.load(Ordering::SeqCst), 2);
         assert_virtual_time(fake.trace[3].1, Duration::from_secs(3));
-        assert_eq!(fake.dropped_at_close, [0, 1]);
+        assert_virtual_time(fake.trace[4].1, Duration::from_secs(4));
+        assert_eq!(fake.dropped_at_close, [0, 1, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_start_retries_with_capped_backoff() {
+        let fake = case(
+            1,
+            &[
+                (Open(0, false), Fail),
+                (Close(0), Success),
+                (Open(0, true), Fail),
+                (Close(0), Success),
+                (Open(0, true), Fail),
+                (Close(0), Success),
+                (Open(0, true), Fail),
+                (Close(0), Success),
+                (Open(0, true), Stop),
+                (Close(0), Success),
+            ],
+            CollectorExit::Shutdown,
+        )
+        .await;
+        for (index, seconds) in [0, 1, 3, 7, 11].into_iter().enumerate() {
+            assert_virtual_time(fake.trace[index * 2].1, Duration::from_secs(seconds));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_interrupts_cold_start_backoff() {
+        let (stop, rx) = watch::channel(false);
+        let mut fake = Fake::new(
+            1,
+            &[(Open(0, false), Fail), (Close(0), Success)],
+            stop.clone(),
+        );
+        let policy = Policy::new(Duration::from_secs(2));
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(500)).await;
+            stop.send_replace(true);
+        });
+        assert_eq!(run(&mut fake, rx, policy).await, CollectorExit::Shutdown);
+        assert_virtual_time(fake.start.elapsed(), Duration::from_millis(500));
+        assert!(fake.steps.is_empty());
+        assert_eq!(fake.live_backends.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(start_paused = true)]

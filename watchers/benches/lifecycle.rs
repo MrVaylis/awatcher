@@ -175,7 +175,7 @@ mod linux {
             cancellations: 1,
         },
         Case {
-            name: "startup_exhaustion",
+            name: "startup_exhaustion_and_recovery",
             candidates: 2,
             poll_seconds: 2,
             steps: &[
@@ -183,11 +183,14 @@ mod linux {
                 (Close(0), Ready),
                 (Open(1, false), Pending),
                 (Close(1), Ready),
+                (Open(0, true), Ready),
+                (Capture(0), Stop),
+                (Close(0), Ready),
             ],
-            open_seconds: &[0, 0],
-            expected: CollectorExit::NoUsableBackendAtStartup,
-            virtual_seconds: 10,
-            cancellations: 1,
+            open_seconds: &[0, 0, 11],
+            expected: CollectorExit::Shutdown,
+            virtual_seconds: 11,
+            cancellations: 2,
         },
         Case {
             name: "capture_errors_failover",
