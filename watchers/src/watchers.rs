@@ -76,16 +76,12 @@ impl Sample {
 
     async fn publish(self, client: &ReportClient) -> anyhow::Result<()> {
         match self {
-            Self::Idle(status) => client.handle_idle_status(status).await,
+            Self::Idle(status) => client.enqueue_idle_status(status).await,
             Self::Window {
                 app_id,
                 title,
                 extra,
-            } => {
-                client
-                    .send_active_window_with_extra(&app_id, &title, extra)
-                    .await
-            }
+            } => client.enqueue_active_window(&app_id, &title, extra).await,
         }
     }
 }
@@ -204,7 +200,7 @@ impl Driver for DesktopDriver {
             .open(&self.client.config, recovering)
             .await?;
         if recovering {
-            self.client.mark_discontinuous(self.kind).await;
+            self.client.mark_discontinuous(self.kind);
         }
         info!("Selected {} watcher: {}", self.kind, backend.name);
         Ok(())
@@ -233,11 +229,16 @@ pub async fn run_first_supported(
         return CollectorExit::UnexpectedStop;
     };
     let mut driver = DesktopDriver {
-        client,
+        client: client.clone(),
         factories: factories(*watcher_type),
         kind: *watcher_type,
     };
-    lifecycle::run(&mut driver, stop, Policy::new(poll)).await
+    let lifecycle = lifecycle::run(&mut driver, stop.clone(), Policy::new(poll));
+    tokio::pin!(lifecycle);
+    tokio::select! {
+        outcome = &mut lifecycle => outcome,
+        () = client.deliver(*watcher_type, stop) => lifecycle.await,
+    }
 }
 
 #[cfg(test)]
@@ -249,6 +250,7 @@ mod tests {
             port: 5600,
             host: "127.0.0.1".into(),
             api_key: None,
+            native_profile_id: None,
             idle_timeout: chrono::Duration::seconds(60),
             poll_time_idle: chrono::Duration::seconds(3),
             poll_time_window: chrono::Duration::seconds(7),

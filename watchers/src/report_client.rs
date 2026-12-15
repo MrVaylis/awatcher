@@ -1,129 +1,176 @@
 use super::config::{Config, FilterResult};
+use crate::native_transport::NativeTransport;
+use crate::outbox::{Admission, Outbox, Pulse};
 use crate::watchers::{idle::Status, WatcherType};
 use anyhow::Context;
 use aw_client_rust::{AwClient, Event as AwEvent};
 use chrono::{DateTime, TimeDelta, Utc};
+use reqwest::{header, Client, Method, StatusCode, Url};
 use serde_json::{Map, Value};
-use std::collections::{HashMap, VecDeque};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::error::Error;
-use std::future::Future;
-use tokio::sync::Mutex;
+use std::path::PathBuf;
+use tokio::{
+    sync::{watch, Mutex, Notify},
+    time::{sleep, timeout, Duration},
+};
 
 struct ReportBucket {
     name: String,
     bucket_type: &'static str,
-    state: Mutex<BucketState>,
+    registered: Mutex<bool>,
+    outbox: Option<Outbox>,
+    ready: Notify,
 }
 
-#[derive(Default)]
-struct BucketState {
-    registered: bool,
-    continuous: bool,
+struct LegacyTransport {
+    client: Client,
+    base: Url,
+    hostname: String,
 }
 
-enum PublishError {
-    Retryable(anyhow::Error),
-    Rejected(anyhow::Error),
-}
+impl LegacyTransport {
+    fn new(client: &AwClient, config: &Config) -> anyhow::Result<Self> {
+        let mut headers = header::HeaderMap::new();
+        if let Some(key) = &config.api_key {
+            let mut value = header::HeaderValue::from_str(&format!("Bearer {key}"))
+                .context("Invalid legacy API key")?;
+            value.set_sensitive(true);
+            headers.insert(header::AUTHORIZATION, value);
+        }
+        let transport = Client::builder()
+            .default_headers(headers)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        Ok(Self {
+            client: transport,
+            base: client.baseurl.clone(),
+            hostname: client.hostname.clone(),
+        })
+    }
 
-impl PublishError {
-    fn into_inner(self) -> anyhow::Error {
-        match self {
-            Self::Retryable(error) | Self::Rejected(error) => error,
+    fn url(&self, bucket: &str, heartbeat: bool) -> Url {
+        let mut url = self.base.clone();
+        let mut path = url.path_segments_mut().expect("HTTP base URL");
+        path.pop_if_empty().extend(["api", "0", "buckets", bucket]);
+        if heartbeat {
+            path.push("heartbeat");
+        }
+        drop(path);
+        url
+    }
+
+    async fn register(&self, bucket: &str, kind: &str) -> anyhow::Result<()> {
+        let response = self.client.request(Method::POST, self.url(bucket, false)).json(&serde_json::json!({"id":bucket,"client":"awatcher","type":kind,"hostname":self.hostname,"data":{}})).send().await?;
+        anyhow::ensure!(
+            response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED,
+            "Legacy bucket registration returned HTTP {}",
+            response.status()
+        );
+        Ok(())
+    }
+
+    async fn heartbeat(
+        &self,
+        bucket: &str,
+        pulse: &Pulse,
+    ) -> Result<(), (Option<u16>, anyhow::Error)> {
+        let mut url = self.url(bucket, true);
+        url.query_pairs_mut()
+            .append_pair("pulsetime", &pulse.pulsetime.to_string());
+        let response = self
+            .client
+            .request(Method::POST, url)
+            .json(&pulse.event)
+            .send()
+            .await
+            .map_err(|error| (None, anyhow::Error::new(error)))?;
+        let status = response.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err((
+                Some(status.as_u16()),
+                anyhow::anyhow!("Legacy endpoint returned HTTP {status}"),
+            ))
         }
     }
 }
 
-const MAX_PENDING_IDLE_PULSES: usize = 128;
-
-#[derive(Clone, Copy)]
-struct IdlePulse {
-    is_idle: bool,
-    timestamp: DateTime<Utc>,
-    duration: TimeDelta,
-    break_before: bool,
+fn idle_event(is_idle: bool, timestamp: DateTime<Utc>, duration: TimeDelta) -> AwEvent {
+    let mut data = Map::new();
+    data.insert(
+        "status".into(),
+        Value::String(if is_idle { "afk" } else { "not-afk" }.into()),
+    );
+    AwEvent {
+        id: None,
+        timestamp,
+        duration,
+        data,
+    }
 }
 
-impl IdlePulse {
-    fn new(is_idle: bool, timestamp: DateTime<Utc>, duration: TimeDelta) -> Self {
-        Self {
-            is_idle,
-            timestamp,
+fn idle_events(status: Status) -> Vec<AwEvent> {
+    match status {
+        Status::Idle {
+            changed: true,
+            last_input_time,
             duration,
-            break_before: false,
-        }
-    }
-}
-
-#[derive(Default)]
-struct PendingIdle {
-    pulses: VecDeque<IdlePulse>,
-    break_before_next_sample: bool,
-}
-
-impl PendingIdle {
-    // Переход помещается в очередь целиком, до первого сетевого await.
-    fn enqueue(&mut self, status: Status) -> bool {
-        let (first, second) = match status {
-            Status::Idle {
-                changed: true,
-                last_input_time,
-                duration,
-            } => (
-                IdlePulse::new(false, last_input_time, TimeDelta::zero()),
-                Some(IdlePulse::new(
-                    true,
-                    last_input_time,
-                    duration + TimeDelta::milliseconds(1),
-                )),
+        } => vec![
+            idle_event(false, last_input_time, TimeDelta::zero()),
+            idle_event(true, last_input_time, duration + TimeDelta::milliseconds(1)),
+        ],
+        Status::Idle {
+            changed: false,
+            last_input_time,
+            duration,
+        } => vec![idle_event(true, last_input_time, duration)],
+        Status::Active {
+            changed: true,
+            last_input_time,
+        } => vec![
+            idle_event(
+                true,
+                last_input_time - TimeDelta::milliseconds(1),
+                TimeDelta::zero(),
             ),
-            Status::Idle {
-                changed: false,
-                last_input_time,
-                duration,
-            } => (IdlePulse::new(true, last_input_time, duration), None),
-            Status::Active {
-                changed: true,
-                last_input_time,
-            } => (
-                IdlePulse::new(
-                    true,
-                    last_input_time - TimeDelta::milliseconds(1),
-                    TimeDelta::zero(),
-                ),
-                Some(IdlePulse::new(false, last_input_time, TimeDelta::zero())),
-            ),
-            Status::Active {
-                changed: false,
-                last_input_time,
-            } => (
-                IdlePulse::new(false, last_input_time, TimeDelta::zero()),
-                None,
-            ),
-        };
-        self.enqueue_pulses(first, second)
-    }
-
-    fn enqueue_pulses(&mut self, mut first: IdlePulse, second: Option<IdlePulse>) -> bool {
-        let required = if second.is_some() { 2 } else { 1 };
-        if self.pulses.len() + required > MAX_PENDING_IDLE_PULSES {
-            self.break_before_next_sample = true;
-            return false;
-        }
-        first.break_before = std::mem::take(&mut self.break_before_next_sample);
-        self.pulses.push_back(first);
-        self.pulses.extend(second);
-        true
+            idle_event(false, last_input_time, TimeDelta::zero()),
+        ],
+        Status::Active {
+            changed: false,
+            last_input_time,
+        } => vec![idle_event(false, last_input_time, TimeDelta::zero())],
     }
 }
 
 impl ReportBucket {
-    fn new(name: String, bucket_type: &'static str) -> Self {
+    fn new(name: String, bucket_type: &'static str, outbox: Option<Outbox>) -> Self {
         Self {
             name,
             bucket_type,
-            state: Mutex::new(BucketState::default()),
+            registered: Mutex::new(false),
+            outbox,
+            ready: Notify::new(),
         }
+    }
+
+    async fn enqueue(&self, events: Vec<AwEvent>, pulsetime: f64) -> anyhow::Result<()> {
+        let Some(queue) = &self.outbox else {
+            return Ok(());
+        };
+        let accepted = queue.enqueue(events, pulsetime).await?;
+        self.ready.notify_one();
+        anyhow::ensure!(
+            accepted == Admission::Accepted,
+            "{} outbox quota exceeded; previously accepted observations retained",
+            self.bucket_type
+        );
+        Ok(())
     }
 }
 
@@ -132,111 +179,241 @@ pub struct ReportClient {
     pub config: Config,
     idle_bucket: ReportBucket,
     active_window_bucket: ReportBucket,
-    pending_idle: Mutex<PendingIdle>,
+    native: Option<NativeTransport>,
+    legacy: Option<LegacyTransport>,
 }
 
 impl ReportClient {
     pub async fn new(config: Config) -> anyhow::Result<Self, Box<dyn Error>> {
+        let root = if config.no_server {
+            None
+        } else {
+            Some(
+                dirs::data_local_dir()
+                    .context("Local data directory unavailable")?
+                    .join("awatcher")
+                    .join("outbox-v1"),
+            )
+        };
+        Self::with_root(config, root, false).await
+    }
+
+    /// Явный корень очереди для изолированных профилей и синтетических тестов.
+    pub async fn new_with_queue_root(
+        config: Config,
+        root: PathBuf,
+    ) -> anyhow::Result<Self, Box<dyn Error>> {
+        Self::with_root(config, Some(root), false).await
+    }
+
+    #[cfg(test)]
+    async fn new_in_memory(config: Config) -> anyhow::Result<Self, Box<dyn Error>> {
+        Self::with_root(config, None, true).await
+    }
+
+    async fn with_root(
+        config: Config,
+        root: Option<PathBuf>,
+        memory: bool,
+    ) -> anyhow::Result<Self, Box<dyn Error>> {
+        let native = if config.no_server {
+            None
+        } else {
+            NativeTransport::from_config(&config)?
+        };
         let client = AwClient::new_with_api_key(
             &config.client_host(),
             config.port,
             "awatcher",
             config.api_key.clone(),
         )?;
+        let legacy = if !config.no_server && native.is_none() {
+            Some(LegacyTransport::new(&client, &config)?)
+        } else {
+            None
+        };
 
-        let hostname = gethostname::gethostname().into_string().unwrap();
+        let hostname = gethostname::gethostname()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("Hostname is not UTF-8"))?;
         let idle_bucket_name = format!("aw-watcher-afk_{hostname}");
         let active_window_bucket_name = format!("aw-watcher-window_{hostname}");
+        let host = config.client_host().to_ascii_lowercase();
+        let host = if host == "localhost" {
+            "127.0.0.1"
+        } else {
+            &host
+        };
+        let identity = |bucket: &str| {
+            serde_json::to_string(&(host, config.port, &config.native_profile_id, bucket))
+        };
+        let policy_material: Vec<_> = config
+            .filters
+            .iter()
+            .map(|filter| filter.policy_material())
+            .collect();
+        let policy = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&policy_material)?)
+        );
+        let open = |bucket: &str, policy: String| {
+            let identity = identity(bucket);
+            let root = root.clone();
+            let no_server = config.no_server;
+            async move {
+                if no_server {
+                    return Ok::<_, anyhow::Error>(None);
+                }
+                #[cfg(test)]
+                if memory {
+                    return Outbox::memory().map(Some);
+                }
+                let _ = memory;
+                Outbox::open(root.context("Outbox root is required")?, identity?, policy)
+                    .await
+                    .map(Some)
+            }
+        };
+        let (idle, window) = tokio::try_join!(
+            open(&idle_bucket_name, String::new()),
+            open(&active_window_bucket_name, policy)
+        )?;
+        if !config.no_server && native.is_none() {
+            warn!("Legacy /api/0 uses a durable local outbox and HTTP acknowledgements; server commit and idempotency are not guaranteed");
+        }
         Ok(Self {
             client,
             config,
-            idle_bucket: ReportBucket::new(idle_bucket_name, "afkstatus"),
-            active_window_bucket: ReportBucket::new(active_window_bucket_name, "currentwindow"),
-            pending_idle: Mutex::new(PendingIdle::default()),
+            idle_bucket: ReportBucket::new(idle_bucket_name, "afkstatus", idle),
+            active_window_bucket: ReportBucket::new(
+                active_window_bucket_name,
+                "currentwindow",
+                window,
+            ),
+            native,
+            legacy,
         })
     }
 
-    pub(crate) async fn mark_discontinuous(&self, kind: WatcherType) {
+    fn bucket(&self, kind: WatcherType) -> &ReportBucket {
         match kind {
-            WatcherType::Idle => self.pending_idle.lock().await.break_before_next_sample = true,
-            WatcherType::ActiveWindow => {
-                self.active_window_bucket.state.lock().await.continuous = false
-            }
+            WatcherType::Idle => &self.idle_bucket,
+            WatcherType::ActiveWindow => &self.active_window_bucket,
         }
     }
 
-    async fn send_heartbeat(
-        &self,
-        bucket: &ReportBucket,
-        event: &AwEvent,
-        pulsetime: f64,
-        break_before: bool,
-    ) -> Result<(), PublishError> {
-        if self.config.no_server {
+    pub(crate) fn mark_discontinuous(&self, kind: WatcherType) {
+        if let Some(queue) = &self.bucket(kind).outbox {
+            queue.mark_gap();
+        }
+    }
+
+    async fn flush_pending(&self, kind: WatcherType) -> anyhow::Result<()> {
+        let bucket = self.bucket(kind);
+        let Some(queue) = &bucket.outbox else {
             return Ok(());
-        }
-        // Регистрация и публикация независимы для каждого collector.
-        let mut state = bucket.state.lock().await;
-        if !state.registered {
-            Self::create_bucket(&self.client, &bucket.name, bucket.bucket_type)
-                .await
-                .map_err(PublishError::Retryable)?;
-            state.registered = true;
-        }
-
-        // До подтверждения отправки не разрешаем слияние следующего heartbeat
-        // через интервал, результат публикации которого неизвестен.
-        let pulse = if std::mem::take(&mut state.continuous) && !break_before {
-            pulsetime
-        } else {
-            0.0
         };
-        match Self::run_with_retries(|| self.client.heartbeat(&bucket.name, event, pulse)).await {
-            Ok(()) => {
-                state.continuous = true;
-                Ok(())
-            }
-            Err(error) => {
-                let status = error.status().map(|status| status.as_u16());
-                if status == Some(404) {
-                    state.registered = false;
-                }
-                let error = anyhow::Error::new(error).context(format!(
-                    "Failed to send heartbeat for {}",
-                    bucket.bucket_type
-                ));
-                // Явное отклонение payload не должно навсегда остановить AFK.
-                if matches!(status, Some(400 | 413 | 422)) {
-                    Err(PublishError::Rejected(error))
+        let mut registered = bucket.registered.lock().await;
+        let mut rejected = false;
+        // Ограничиваем одну порцию доставки; второй collector работает независимо.
+        for _ in 0..32 {
+            let Some(pending) = queue.front().await? else {
+                break;
+            };
+            let pulse: Pulse =
+                serde_json::from_slice(&pending.body).context("Invalid stored heartbeat")?;
+            if !*registered {
+                if let Some(native) = &self.native {
+                    native
+                        .register(&bucket.name, bucket.bucket_type)
+                        .await
+                        .map_err(|error| error.into_inner())?;
                 } else {
-                    Err(PublishError::Retryable(error))
+                    self.legacy
+                        .as_ref()
+                        .context("Legacy transport is unavailable")?
+                        .register(&bucket.name, bucket.bucket_type)
+                        .await?;
+                }
+                *registered = true;
+            }
+            let result = if let Some(native) = &self.native {
+                native
+                    .heartbeat(&bucket.name, &pulse, &pending.body)
+                    .await
+                    .map_err(|error| (error.status(), error.into_inner()))
+            } else {
+                self.legacy
+                    .as_ref()
+                    .context("Legacy transport is unavailable")?
+                    .heartbeat(&bucket.name, &pulse)
+                    .await
+            };
+            match result {
+                Ok(()) => queue.acknowledge(pending).await?,
+                Err((status, error)) => {
+                    if status == Some(404) {
+                        *registered = false;
+                    }
+                    if matches!(status, Some(400 | 413 | 422)) {
+                        queue.reject(pending).await?;
+                        error!(
+                            "{} heartbeat rejected and retained in local outbox (HTTP {})",
+                            bucket.bucket_type,
+                            status.unwrap()
+                        );
+                        rejected = true;
+                    } else {
+                        // Повтор всегда использует прежний payload и request_id.
+                        return Err(error.context(format!(
+                            "{} heartbeat delivery failed; pending observation retained",
+                            bucket.bucket_type
+                        )));
+                    }
                 }
             }
         }
+        anyhow::ensure!(
+            !rejected,
+            "Server rejected one or more heartbeat observations; rejected records retained"
+        );
+        Ok(())
     }
 
-    async fn run_with_retries<F, Fut, T, E>(f: F) -> Result<T, E>
-    where
-        F: Fn() -> Fut,
-        Fut: Future<Output = Result<T, E>>,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        for (attempt, &secs) in [1, 2, 4].iter().enumerate() {
-            match f().await {
-                Ok(val) => return Ok(val),
-                Err(e)
-                    if e.to_string()
-                        .contains("tcp connect error: Connection refused") =>
-                {
-                    warn!("Failed to connect on attempt #{attempt}, retrying: {e}");
-
-                    tokio::time::sleep(tokio::time::Duration::from_secs(secs)).await;
+    pub(crate) async fn deliver(&self, kind: WatcherType, mut stop: watch::Receiver<bool>) {
+        let bucket = self.bucket(kind);
+        let mut delay = Duration::from_secs(1);
+        loop {
+            let result = tokio::select! {
+                biased;
+                _ = stop.wait_for(|requested| *requested) => return,
+                result = timeout(Duration::from_secs(10), self.flush_pending(kind)) => result,
+            };
+            match result {
+                Ok(Ok(())) => {
+                    delay = Duration::from_secs(1);
+                    tokio::select! {
+                        biased;
+                        _ = stop.wait_for(|requested| *requested) => return,
+                        () = bucket.ready.notified() => {},
+                        () = sleep(delay) => {},
+                    }
                 }
-                Err(e) => return Err(e),
+                result => {
+                    match result {
+                        Ok(Err(error)) => warn!("{kind} delivery: {error:#}"),
+                        Err(_) => warn!("{kind} delivery timed out; pending observations retained"),
+                        Ok(Ok(())) => unreachable!(),
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = stop.wait_for(|requested| *requested) => return,
+                        () = sleep(delay) => {},
+                    }
+                    delay = (delay * 2).min(Duration::from_secs(30));
+                }
             }
         }
-
-        f().await
     }
 
     pub async fn ping(
@@ -245,36 +422,14 @@ impl ReportClient {
         timestamp: DateTime<Utc>,
         duration: TimeDelta,
     ) -> anyhow::Result<()> {
-        if self.config.no_server {
-            return Ok(());
-        }
-        let mut pending = self.pending_idle.lock().await;
-        let accepted = pending.enqueue_pulses(IdlePulse::new(is_idle, timestamp, duration), None);
-        self.flush_idle(&mut pending, accepted).await
+        self.enqueue_idle(vec![idle_event(is_idle, timestamp, duration)])
+            .await?;
+        self.flush_pending(WatcherType::Idle).await
     }
 
-    async fn send_idle_pulse(&self, pulse: IdlePulse) -> Result<(), PublishError> {
-        let mut data = Map::new();
-        data.insert(
-            "status".to_string(),
-            Value::String((if pulse.is_idle { "afk" } else { "not-afk" }).to_string()),
-        );
-
-        let event = AwEvent {
-            id: None,
-            timestamp: pulse.timestamp,
-            duration: pulse.duration,
-            data,
-        };
-
+    async fn enqueue_idle(&self, events: Vec<AwEvent>) -> anyhow::Result<()> {
         let pulsetime = (self.config.idle_timeout + self.config.poll_time_idle).num_seconds();
-        self.send_heartbeat(
-            &self.idle_bucket,
-            &event,
-            pulsetime as f64,
-            pulse.break_before,
-        )
-        .await
+        self.idle_bucket.enqueue(events, pulsetime as f64).await
     }
 
     pub async fn send_active_window(&self, app_id: &str, title: &str) -> anyhow::Result<()> {
@@ -283,6 +438,17 @@ impl ReportClient {
     }
 
     pub async fn send_active_window_with_extra(
+        &self,
+        app_id: &str,
+        title: &str,
+        extra_data: Option<HashMap<String, String>>,
+    ) -> anyhow::Result<()> {
+        self.enqueue_active_window(app_id, title, extra_data)
+            .await?;
+        self.flush_pending(WatcherType::ActiveWindow).await
+    }
+
+    pub(crate) async fn enqueue_active_window(
         &self,
         app_id: &str,
         title: &str,
@@ -302,7 +468,7 @@ impl ReportClient {
                 }
             }
         } else {
-            self.mark_discontinuous(WatcherType::ActiveWindow).await;
+            self.mark_discontinuous(WatcherType::ActiveWindow);
             return Ok(());
         }
 
@@ -314,14 +480,9 @@ impl ReportClient {
         };
 
         let interval_margin = self.config.poll_time_window.num_seconds() + 1;
-        self.send_heartbeat(
-            &self.active_window_bucket,
-            &event,
-            interval_margin as f64,
-            false,
-        )
-        .await
-        .map_err(PublishError::into_inner)
+        self.active_window_bucket
+            .enqueue(vec![event], interval_margin as f64)
+            .await
     }
 
     fn get_filtered_data(&self, app_id: &str, title: &str) -> Option<(String, String)> {
@@ -351,50 +512,13 @@ impl ReportClient {
         }
     }
 
-    async fn create_bucket(
-        client: &AwClient,
-        bucket_name: &str,
-        bucket_type: &str,
-    ) -> anyhow::Result<()> {
-        let request = || client.create_bucket_simple(bucket_name, bucket_type);
-
-        Self::run_with_retries(request)
-            .await
-            .with_context(|| format!("Failed to create bucket {bucket_name}"))
-    }
-
     pub async fn handle_idle_status(&self, status: Status) -> anyhow::Result<()> {
-        if self.config.no_server {
-            return Ok(());
-        }
-        let mut pending = self.pending_idle.lock().await;
-        let accepted = pending.enqueue(status);
-        self.flush_idle(&mut pending, accepted).await
+        self.enqueue_idle_status(status).await?;
+        self.flush_pending(WatcherType::Idle).await
     }
 
-    async fn flush_idle(&self, pending: &mut PendingIdle, accepted: bool) -> anyhow::Result<()> {
-        if !accepted {
-            // Переполнение явно сигнализируется, но не мешает выгрузить старые события.
-            error!("Pending idle heartbeat queue is full; observation dropped");
-        }
-        let mut rejection = None;
-        while let Some(pulse) = pending.pulses.front().copied() {
-            // Ошибка или отмена оставляет текущую запись и все последующие в очереди.
-            match self.send_idle_pulse(pulse).await {
-                Ok(()) => {}
-                Err(PublishError::Retryable(error)) => return Err(error),
-                Err(PublishError::Rejected(error)) => {
-                    error!("Idle heartbeat rejected by server; observation dropped: {error:#}");
-                    rejection = Some(error);
-                }
-            }
-            pending.pulses.pop_front();
-        }
-        anyhow::ensure!(accepted, "Pending idle heartbeat queue is full");
-        if let Some(error) = rejection {
-            return Err(error.context("Server rejected one or more idle heartbeat observations"));
-        }
-        Ok(())
+    pub(crate) async fn enqueue_idle_status(&self, status: Status) -> anyhow::Result<()> {
+        self.enqueue_idle(idle_events(status)).await
     }
 }
 
@@ -494,10 +618,11 @@ mod tests {
     }
 
     async fn client(port: u16) -> ReportClient {
-        ReportClient::new(Config {
+        ReportClient::new_in_memory(Config {
             port,
             host: "127.0.0.1".into(),
             api_key: None,
+            native_profile_id: None,
             idle_timeout: TimeDelta::seconds(60),
             poll_time_idle: TimeDelta::seconds(3),
             poll_time_window: TimeDelta::seconds(7),
@@ -510,6 +635,124 @@ mod tests {
 
     fn start() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2021, 3, 1, 13, 30, 0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_lost_ack_and_restart_reuses_exact_request() {
+        use serde_json::json;
+        const PROFILE: &str = "0123456789abcdef0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut heartbeat_bodies = Vec::new();
+            for index in 0..7 {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "native mock request timeout");
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(error) => panic!("native mock accept: {error}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                let mut length = 0;
+                let mut profile = None;
+                loop {
+                    let mut header = String::new();
+                    assert!(reader.read_line(&mut header).unwrap() > 0);
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse::<usize>().unwrap();
+                        }
+                        if name.eq_ignore_ascii_case("x-aw-profile-id") {
+                            profile = Some(value.trim().to_owned());
+                        }
+                    }
+                }
+                assert_eq!(profile.as_deref(), Some(PROFILE));
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                drop(reader);
+                let path = line.split_whitespace().nth(1).unwrap();
+                let suffix = path.strip_prefix("/api/v1/profile-bound/").unwrap();
+                let response = match index {
+                    0 | 3 => {
+                        assert_eq!(suffix, "info");
+                        json!({"api_version":"v1","mode":"durable","durable_writes":true,"profile_id":PROFILE})
+                    }
+                    1 | 4 => {
+                        let bucket = suffix.strip_prefix("buckets/").unwrap();
+                        json!({"api_version":"v1","mode":"durable","bucket":{"id":bucket,"type":"afkstatus","client":"awatcher","hostname":"!local","data":{}}})
+                    }
+                    _ => {
+                        let bucket = suffix
+                            .strip_prefix("buckets/")
+                            .unwrap()
+                            .strip_suffix("/heartbeat")
+                            .unwrap();
+                        let pulse: Pulse = serde_json::from_slice(&body).unwrap();
+                        heartbeat_bodies.push(body);
+                        if index == 2 {
+                            continue;
+                        } // Запись принята, HTTP-ответ потерян.
+                        let request_id = if index == 5 {
+                            "wrong"
+                        } else {
+                            &pulse.request_id
+                        };
+                        json!({"api_version":"v1","mode":"durable","durable":true,"bucket_id":bucket,"receipt":{"request_id":request_id,"accepted":1,"event_ids":["1"]}})
+                    }
+                };
+                let bytes = serde_json::to_vec(&response).unwrap();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
+                stream.write_all(&bytes).unwrap();
+            }
+            assert_eq!(heartbeat_bodies.len(), 3);
+            assert_eq!(heartbeat_bodies[0], heartbeat_bodies[1]);
+            assert_eq!(heartbeat_bodies[1], heartbeat_bodies[2]);
+        });
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("outbox");
+        let config = || Config {
+            port,
+            host: "127.0.0.1".into(),
+            api_key: None,
+            native_profile_id: Some(PROFILE.into()),
+            idle_timeout: TimeDelta::seconds(30),
+            poll_time_idle: TimeDelta::seconds(3),
+            poll_time_window: TimeDelta::seconds(7),
+            no_server: false,
+            filters: Vec::new(),
+        };
+        let first = ReportClient::new_with_queue_root(config(), root.clone())
+            .await
+            .unwrap();
+        assert!(first.ping(false, start(), TimeDelta::zero()).await.is_err());
+        drop(first);
+        let resumed = ReportClient::new_with_queue_root(config(), root)
+            .await
+            .unwrap();
+        assert!(resumed.flush_pending(WatcherType::Idle).await.is_err());
+        let queue = resumed.idle_bucket.outbox.as_ref().unwrap();
+        assert!(queue.front().await.unwrap().is_some());
+        resumed.flush_pending(WatcherType::Idle).await.unwrap();
+        assert!(queue.front().await.unwrap().is_none());
+        worker.join().unwrap();
     }
 
     fn creation(request: &Request, kind: &str) {
@@ -571,7 +814,7 @@ mod tests {
         heartbeat(&requests[5], "afk", 63);
         heartbeat(&requests[6], "afk", 63);
         creation(&requests[7], "afkstatus");
-        heartbeat(&requests[8], "afk", 0);
+        heartbeat(&requests[8], "afk", 63);
         assert_eq!(requests[6].body, requests[8].body);
         heartbeat(&requests[9], "afk", 63);
         heartbeat(&requests[10], "window", 8);
@@ -579,7 +822,7 @@ mod tests {
 
     #[tokio::test]
     async fn window_recovery_disables_merge_for_first_confirmed_pulse() {
-        let (port, worker) = mock(&[200, 200, 200, 503, 200, 200]);
+        let (port, worker) = mock(&[200, 200, 200, 503, 200, 200, 200]);
         let client = client(port).await;
         client
             .send_active_window("synthetic", "window")
@@ -589,7 +832,7 @@ mod tests {
             .send_active_window("synthetic", "window")
             .await
             .unwrap();
-        client.mark_discontinuous(WatcherType::ActiveWindow).await;
+        client.mark_discontinuous(WatcherType::ActiveWindow);
         assert!(client
             .send_active_window("synthetic", "window")
             .await
@@ -604,9 +847,10 @@ mod tests {
             .unwrap();
         let requests = worker.join().unwrap();
         creation(&requests[0], "currentwindow");
-        for (request, pulse) in requests[1..].iter().zip([0, 8, 0, 0, 8]) {
+        for (request, pulse) in requests[1..].iter().zip([0, 8, 0, 0, 8, 8]) {
             heartbeat(request, "window", pulse);
         }
+        assert_eq!(requests[3].body, requests[4].body);
     }
 
     #[tokio::test]
@@ -625,7 +869,7 @@ mod tests {
         };
         client.handle_idle_status(active(false, 0)).await.unwrap();
         assert!(client.handle_idle_status(idle(true, 3, 60)).await.is_err());
-        client.mark_discontinuous(WatcherType::Idle).await;
+        client.mark_discontinuous(WatcherType::Idle);
         client
             .handle_idle_status(idle(false, 100, 1))
             .await
@@ -643,11 +887,11 @@ mod tests {
             (0, "not-afk"),
             (63, "not-afk"),
             (63, "afk"),
-            (0, "afk"),
+            (63, "afk"),
             (0, "afk"),
             (63, "afk"),
             (63, "afk"),
-            (0, "afk"),
+            (63, "afk"),
             (63, "not-afk"),
             (63, "not-afk"),
         ]) {
@@ -657,7 +901,15 @@ mod tests {
         assert_eq!(requests[3].body, requests[4].body);
         assert_eq!(requests[7].body, requests[8].body);
         assert_ne!(requests[4].body["timestamp"], requests[5].body["timestamp"]);
-        assert!(client.pending_idle.lock().await.pulses.is_empty());
+        assert!(client
+            .idle_bucket
+            .outbox
+            .as_ref()
+            .unwrap()
+            .front()
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -689,18 +941,34 @@ mod tests {
         }
         resume.send(()).unwrap();
         {
-            let pending = client.pending_idle.lock().await;
-            assert_eq!(pending.pulses.len(), 1);
-            assert!(pending.pulses.front().unwrap().is_idle);
+            let pending = client
+                .idle_bucket
+                .outbox
+                .as_ref()
+                .unwrap()
+                .front()
+                .await
+                .unwrap()
+                .unwrap();
+            let pulse: Pulse = serde_json::from_slice(&pending.body).unwrap();
+            assert_eq!(pulse.event.data["status"], "afk");
         }
         client.handle_idle_status(idle(false, 63)).await.unwrap();
         let requests = worker.join().unwrap();
         heartbeat(&requests[2], "afk", 63);
         heartbeat(&requests[3], "afk", 63);
-        heartbeat(&requests[4], "afk", 0);
+        heartbeat(&requests[4], "afk", 63);
         heartbeat(&requests[5], "afk", 63);
         assert_eq!(requests[3].body, requests[4].body);
-        assert!(client.pending_idle.lock().await.pulses.is_empty());
+        assert!(client
+            .idle_bucket
+            .outbox
+            .as_ref()
+            .unwrap()
+            .front()
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -729,33 +997,28 @@ mod tests {
         heartbeat(&requests[4], "afk", 63);
         assert_eq!(requests[2].body["data"]["status"], "not-afk");
         assert_eq!(requests[3].body["data"]["status"], "afk");
-        assert!(client.pending_idle.lock().await.pulses.is_empty());
+        assert!(client
+            .idle_bucket
+            .outbox
+            .as_ref()
+            .unwrap()
+            .front()
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[test]
-    fn overflow_preserves_existing_pulses_and_next_transition_is_atomic() {
+    fn idle_transition_builds_both_pulses_with_exact_boundaries() {
         let now = start();
-        let mut pending = PendingIdle::default();
-        for _ in 0..MAX_PENDING_IDLE_PULSES - 1 {
-            assert!(pending.enqueue(Status::Active {
-                changed: false,
-                last_input_time: now
-            }));
-        }
-        assert!(!pending.enqueue(Status::Active {
+        let pair = idle_events(Status::Active {
             changed: true,
-            last_input_time: now
-        }));
-        assert_eq!(pending.pulses.len(), MAX_PENDING_IDLE_PULSES - 1);
-        pending.pulses.pop_front();
-        assert!(pending.enqueue(Status::Active {
-            changed: true,
-            last_input_time: now
-        }));
-        assert_eq!(pending.pulses.len(), MAX_PENDING_IDLE_PULSES);
-        let first = &pending.pulses[MAX_PENDING_IDLE_PULSES - 2];
-        let second = pending.pulses.back().unwrap();
-        assert!(first.is_idle && first.break_before);
-        assert!(!second.is_idle && !second.break_before);
+            last_input_time: now,
+        });
+        assert_eq!(pair.len(), 2);
+        assert_eq!(pair[0].data["status"], "afk");
+        assert_eq!(pair[0].timestamp, now - TimeDelta::milliseconds(1));
+        assert_eq!(pair[1].data["status"], "not-afk");
+        assert_eq!(pair[1].timestamp, now);
     }
 }

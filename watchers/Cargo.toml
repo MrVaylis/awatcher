@@ -38,6 +38,11 @@ dirs = "6.0.0"
 serde = { workspace = true, features = ["derive"] }
 serde_default = "0.2.0"
 serde_json = "1.0.132"
+rusqlite = { version = "0.37.0", features = ["bundled"] }
+sha2 = "0.10.8"
+uuid = { version = "1.10.0", features = ["v4"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["json"] }
+libc = "0.2.174"
 regex = "1.11.1"
 gethostname = "1.0.2"
 log = { workspace = true }

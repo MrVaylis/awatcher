@@ -40,17 +40,21 @@ mod tests {
     use std::{net::TcpListener, time::Duration};
     use watchers::{config::Config, ReportClient};
 
-    async fn publisher(port: u16) -> Result<ReportClient> {
-        ReportClient::new(Config {
-            port,
-            host: "127.0.0.1".into(),
-            api_key: None,
-            idle_timeout: TimeDelta::seconds(60),
-            poll_time_idle: TimeDelta::seconds(3),
-            poll_time_window: TimeDelta::seconds(7),
-            no_server: false,
-            filters: Vec::new(),
-        })
+    async fn publisher(port: u16, root: std::path::PathBuf) -> Result<ReportClient> {
+        ReportClient::new_with_queue_root(
+            Config {
+                port,
+                host: "127.0.0.1".into(),
+                api_key: None,
+                native_profile_id: None,
+                idle_timeout: TimeDelta::seconds(60),
+                poll_time_idle: TimeDelta::seconds(3),
+                poll_time_window: TimeDelta::seconds(7),
+                no_server: false,
+                filters: Vec::new(),
+            },
+            root,
+        )
         .await
         .map_err(|error| anyhow!("{error}"))
     }
@@ -75,7 +79,9 @@ mod tests {
         let mut server = tokio::spawn(async move { rocket.launch().await });
 
         let result = tokio::time::timeout(Duration::from_secs(20), async {
-            let first = publisher(port).await?;
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path().join("outbox");
+            let first = publisher(port, root.clone()).await?;
             first
                 .client
                 .wait_for_start()
@@ -94,7 +100,7 @@ mod tests {
             }
             drop(first);
 
-            let resumed = publisher(port).await?;
+            let resumed = publisher(port, root).await?;
             anyhow::ensure!(
                 resumed.client.get_info().await?.device_id == device_id,
                 "unexpected server identity after restart"

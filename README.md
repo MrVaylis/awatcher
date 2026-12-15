@@ -68,6 +68,16 @@ as soon as the environment has the necessary interfaces.
 
 ## Configuration
 
+### Reliable delivery
+
+When server reporting is enabled, AFK and window observations are admitted into two private SQLite outboxes under `$XDG_DATA_HOME/awatcher/outbox-v1` (normally `~/.local/share/awatcher/outbox-v1`). Each outbox is scoped to the configured endpoint, profile mode and bucket. Directories and files are owner-only; the files contain filtered activity data, not API keys. `--no-server` does not open or replay these queues.
+
+Each outbox retains up to 4096 records and 16 MiB of serialized payloads, including retained rejected records. An AFK transition is admitted as one transaction, with both heartbeat records. New observations are rejected with a diagnostic when the quota is exhausted. Delivery is ordered within each bucket, runs separately from capture, and retries with capped backoff. On restart pending observations retain their original payload and request ID. A changed window filter policy retains previously queued observations locally without automatically sending them under the new policy. Explicit HTTP payload rejections are also retained for inspection, and still consume quota. Keep the queue directory private and inspect or remove rejected records only after stopping the watcher and deciding whether the records are needed.
+
+The legacy `/api/0` server acknowledges HTTP requests but does not provide a durable receipt or idempotency key. A lost response can therefore cause a repeated heartbeat, and a successful HTTP response alone does not prove a server-side durable commit. The local queue cannot solve this limitation. Legacy delivery does not follow redirects or use proxy environment variables; configure the intended endpoint directly.
+
+For an external native `aw-engine` supporting profile-bound `/api/v1`, set `native-profile-id` in `[server]` to the explicitly selected 32-character lowercase hexadecimal profile ID. This mode is loopback-only, never falls back to `/api/0`, and removes a pending heartbeat only after validating the durable receipt and stable request ID. Configure `idle-timeout-seconds + poll-time-idle-seconds <= 60` and `poll-time-window-seconds <= 59` to match the current native API pulse limit. The bundled legacy server does not support this mode. Changing the endpoint or native profile selects a different outbox; it never replays the prior destination's queue automatically.
+
 The config file is in the default directory (`~/.config/awatcher`).
 ```toml
 [server]

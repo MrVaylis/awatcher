@@ -4,6 +4,8 @@
 extern crate log;
 
 pub mod config;
+mod native_transport;
+mod outbox;
 mod report_client;
 mod watchers;
 

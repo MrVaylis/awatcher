@@ -15,6 +15,7 @@ pub fn default_config() -> String {
 # port = {}
 # host = "{}"
 # api-key = ""
+# native-profile-id = "" # Explicit durable /api/v1 profile (loopback only)
 
 [awatcher]
 # idle-timeout-seconds={}
@@ -63,6 +64,8 @@ pub struct ServerConfig {
     pub host: String,
     #[serde(default, rename = "api-key", alias = "api_key")]
     pub api_key: Option<String>,
+    #[serde(default, rename = "native-profile-id")]
+    pub native_profile_id: Option<String>,
 }
 
 #[derive(Deserialize, DefaultFromSerde)]

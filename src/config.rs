@@ -112,13 +112,23 @@ pub fn from_cli() -> anyhow::Result<RunnerConfig> {
 
     let config = new_with_cli(&matches)?;
 
-    let api_key = resolve_api_key(matches.get_one("api-key").cloned(), &config);
+    #[cfg(feature = "bundle")]
+    anyhow::ensure!(config.server.native_profile_id.is_none(), "native-profile-id requires an external native aw-engine; the bundle uses the legacy server");
+    let api_key = if config.server.native_profile_id.is_some() {
+        matches
+            .get_one::<String>("api-key")
+            .cloned()
+            .or_else(|| config.server.api_key.clone())
+    } else {
+        resolve_api_key(matches.get_one("api-key").cloned(), &config)
+    };
 
     Ok(RunnerConfig {
         watchers_config: Config {
             port: config.server.port,
             host: config.server.host,
             api_key,
+            native_profile_id: config.server.native_profile_id,
             idle_timeout: config.client.get_idle_timeout(),
             poll_time_idle: config.client.get_poll_time_idle(),
             poll_time_window: config.client.get_poll_time_window(),

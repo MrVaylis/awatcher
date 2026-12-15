@@ -45,6 +45,17 @@ pub struct Replacement {
 }
 
 impl Filter {
+    pub(crate) fn policy_material(
+        &self,
+    ) -> (Option<&str>, Option<&str>, Option<&str>, Option<&str>) {
+        (
+            self.match_app_id.as_ref().map(Regex::as_str),
+            self.match_title.as_ref().map(Regex::as_str),
+            self.replace_app_id.as_deref(),
+            self.replace_title.as_deref(),
+        )
+    }
+
     fn is_valid(&self) -> bool {
         self.match_app_id.is_some() || self.match_title.is_some()
     }
