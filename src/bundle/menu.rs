@@ -1,8 +1,8 @@
+use crate::shutdown::ShutdownHandle;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::str::FromStr;
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::modules::Manager;
 
@@ -10,7 +10,7 @@ pub struct Tray {
     server_host: String,
     server_port: u16,
     config_file: PathBuf,
-    shutdown_sender: UnboundedSender<()>,
+    shutdown: ShutdownHandle,
     watchers_manager: Manager,
     checks: HashMap<PathBuf, bool>,
 }
@@ -20,7 +20,7 @@ impl Tray {
         server_host: String,
         server_port: u16,
         config_file: PathBuf,
-        shutdown_sender: UnboundedSender<()>,
+        shutdown: ShutdownHandle,
         watchers_manager: Manager,
     ) -> Self {
         let is_zero_first_octet = match Ipv4Addr::from_str(&server_host) {
@@ -44,7 +44,7 @@ impl Tray {
             server_host,
             server_port,
             config_file,
-            shutdown_sender,
+            shutdown,
             watchers_manager,
             checks,
         }
@@ -145,7 +145,7 @@ impl ksni::Tray for Tray {
                 label: "Exit".into(),
                 icon_name: "application-exit".into(),
                 activate: Box::new(move |this: &mut Self| {
-                    this.shutdown_sender.send(()).unwrap();
+                    this.shutdown.request();
                 }),
                 ..Default::default()
             }

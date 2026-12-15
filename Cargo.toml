@@ -46,6 +46,8 @@ clap = { version = "4.5.45", features = ["string", "env"] }
 fern = { version = "0.7.1", features = ["colored"] }
 log = { workspace = true }
 anyhow = { workspace = true }
+libc = "0.2.174"
+signal-hook-registry = "1.4.2"
 tokio = { workspace = true, features = ["rt", "macros", "signal", "sync", "time"] }
 
 ksni = {version = "0.2.2", optional = true}

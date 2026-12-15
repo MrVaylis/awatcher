@@ -194,3 +194,7 @@ to build the "dist" folder,
 The complete bundled version is also built and released.
 
 The tray can be disabled with `--no-tray` option in the bundled version.
+
+## Shutdown
+
+SIGTERM, SIGINT and the tray exit action request cooperative shutdown. Collectors receive up to eight seconds of grace and one second of abort draining; the bundled server receives four seconds of grace and one second of abort draining. A separate watchdog enforces a 15-second process deadline (plus up to 50 ms for signal observation under normal scheduling), returning exit status 124 if the process cannot finish. Already committed outbox records remain available for the next start. This is a userspace deadline, not a guarantee against an uninterruptible kernel operation or an external watcher process.

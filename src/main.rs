@@ -11,15 +11,13 @@ mod bundle;
 mod collectors;
 #[cfg(target_os = "linux")]
 mod config;
+#[cfg(target_os = "linux")]
+mod shutdown;
 
 #[cfg(target_os = "linux")]
 use std::error::Error;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
-use tokio::signal::unix::{signal, SignalKind};
-#[cfg(all(target_os = "linux", feature = "bundle"))]
-use tokio::sync::mpsc;
 #[cfg(target_os = "linux")]
 use tokio::{sync::watch, time::Duration};
 #[cfg(target_os = "linux")]
@@ -49,16 +47,27 @@ async fn run_collectors(
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> anyhow::Result<(), Box<dyn Error>> {
+fn main() -> anyhow::Result<(), Box<dyn Error>> {
+    let watchdog = shutdown::ShutdownWatchdog::start()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run(&watchdog));
+    watchdog.handle().request();
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    watchdog.finish();
+    result
+}
+
+#[cfg(target_os = "linux")]
+async fn run(watchdog: &shutdown::ShutdownWatchdog) -> anyhow::Result<(), Box<dyn Error>> {
     let config = config::from_cli()?;
     #[cfg(feature = "bundle")]
     let no_tray = config.no_tray;
     #[cfg(feature = "bundle")]
     let config_file = config.config_file;
     let config = config.watchers_config;
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut shutdown_requested = watchdog.subscribe();
 
     if config.no_server {
         warn!(
@@ -82,14 +91,15 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
         config.poll_time_window.num_seconds()
     );
     #[cfg(feature = "bundle")]
-    let (shutdown_send, mut shutdown_recv) = mpsc::unbounded_channel();
+    let (bundle_stop, bundle_stop_rx) = watch::channel(false);
     #[cfg(feature = "bundle")]
     let mut bundle_handle = tokio::spawn(bundle::run(
         config.host.clone(),
         config.port,
         config_file,
         no_tray,
-        shutdown_send,
+        watchdog.handle(),
+        bundle_stop_rx,
     ));
 
     let (stop, _) = watch::channel(false);
@@ -101,8 +111,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     let result = {
         tokio::select!(
             biased;
-            _ = sigterm.recv() => { warn!("Caught SIGTERM, shutting down..."); Ok(()) },
-            _ = sigint.recv() => { warn!("Caught SIGINT, shutting down..."); Ok(()) },
+            _ = shutdown_requested.wait_for(|requested| *requested) => { warn!("Shutdown requested"); Ok(()) },
             result = run_collectors(config, &mut tasks, &stop) => result,
         )
     };
@@ -111,9 +120,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     let result = {
         tokio::select!(
             biased;
-            _ = sigterm.recv() => { warn!("Caught SIGTERM, shutting down..."); Ok(()) },
-            _ = sigint.recv() => { warn!("Caught SIGINT, shutting down..."); Ok(()) },
-            Some(()) = shutdown_recv.recv() => Ok(()),
+            _ = shutdown_requested.wait_for(|requested| *requested) => { warn!("Shutdown requested"); Ok(()) },
             result = &mut bundle_handle => {
                 bundle_finished = true;
                 match result {
@@ -125,13 +132,29 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
         )
     };
 
-    let cleanup = tasks.stop(&stop, Duration::from_secs(10)).await;
+    watchdog.handle().request();
+    let cleanup = tasks.stop(&stop, Duration::from_secs(8)).await;
     #[cfg(feature = "bundle")]
     if !bundle_finished {
-        bundle_handle.abort();
-        if let Err(error) = bundle_handle.await {
-            if !error.is_cancelled() {
-                error!("Bundled server task failed during shutdown");
+        bundle_stop.send_replace(true);
+        match tokio::time::timeout(Duration::from_secs(4), &mut bundle_handle).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) => {
+                error!("Bundled server failed during shutdown: {error}");
+                result?;
+                return Err(error.into());
+            }
+            Ok(Err(error)) => {
+                error!("Bundled server task failed during shutdown: {error}");
+                result?;
+                return Err(error.into());
+            }
+            Err(_) => {
+                error!("Bundled server shutdown deadline exceeded");
+                bundle_handle.abort();
+                let _ = tokio::time::timeout(Duration::from_secs(1), &mut bundle_handle).await;
+                result?;
+                return Err(anyhow::anyhow!("Bundled server shutdown required abort").into());
             }
         }
     }

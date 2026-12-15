@@ -88,8 +88,16 @@ impl Collectors {
         if graceful.is_err() {
             error!("Collector graceful shutdown deadline exceeded");
             self.tasks.abort_all();
-            while let Some(done) = self.tasks.join_next_with_id().await {
-                self.record(done, true);
+            if timeout(Duration::from_secs(1), async {
+                while let Some(done) = self.tasks.join_next_with_id().await {
+                    self.record(done, true);
+                }
+            })
+            .await
+            .is_err()
+            {
+                error!("Collector abort drain deadline exceeded");
+                return Err(anyhow!("Collector abort did not finish within deadline"));
             }
             return Err(anyhow!("Collector shutdown required abort"));
         }

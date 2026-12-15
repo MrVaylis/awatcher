@@ -2,16 +2,18 @@ mod menu;
 mod modules;
 mod server;
 
+use crate::shutdown::ShutdownHandle;
 pub use menu::Tray;
 use std::path::PathBuf;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::watch;
 
 pub async fn run(
     host: String,
     port: u16,
     config_file: PathBuf,
     no_tray: bool,
-    shutdown_sender: UnboundedSender<()>,
+    shutdown: ShutdownHandle,
+    stop: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let manager = modules::Manager::new(
         &std::env::var("PATH").unwrap_or_default(),
@@ -19,10 +21,10 @@ pub async fn run(
     );
 
     if !no_tray {
-        let tray = Tray::new(host.clone(), port, config_file, shutdown_sender, manager);
+        let tray = Tray::new(host.clone(), port, config_file, shutdown, manager);
         let service = ksni::TrayService::new(tray);
         service.spawn();
     }
 
-    server::run(host, port).await
+    server::run(host, port, stop).await
 }

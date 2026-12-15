@@ -2,7 +2,11 @@ use anyhow::{anyhow, Result};
 use aw_server::endpoints::{build_rocket, AssetResolver, ServerState};
 use std::net::ToSocketAddrs;
 
-pub async fn run(host: String, port: u16) -> Result<()> {
+pub async fn run(
+    host: String,
+    port: u16,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
     let profile = "default";
     let db_path = aw_server::dirs::db_path(profile)
         .map_err(|()| anyhow!("DB path is not found"))?
@@ -26,10 +30,18 @@ pub async fn run(host: String, port: u16) -> Result<()> {
         .map_err(|err| anyhow!("Datastore initialization failed: {err:?}"))?;
     let device_id = aw_server::device_id::get_device_id();
     let server_state = ServerState::new(datastore, AssetResolver::new(None), device_id);
-    build_rocket(server_state, config)
-        .launch()
-        .await
-        .map_err(|err| anyhow!("Bundled server failed: {err}"))?;
+    let rocket = build_rocket(server_state, config).ignite().await?;
+    let shutdown = rocket.shutdown();
+    let launch = rocket.launch();
+    tokio::pin!(launch);
+    let result = tokio::select! {
+        result = &mut launch => result,
+        _ = stop.wait_for(|requested| *requested) => {
+            shutdown.notify();
+            launch.await
+        }
+    };
+    result.map_err(|err| anyhow!("Bundled server failed: {err}"))?;
     Ok(())
 }
 
