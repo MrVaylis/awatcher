@@ -32,3 +32,116 @@ pub async fn run(host: String, port: u16) -> Result<()> {
         .map_err(|err| anyhow!("Bundled server failed: {err}"))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeDelta, TimeZone, Utc};
+    use std::{net::TcpListener, time::Duration};
+    use watchers::{config::Config, ReportClient};
+
+    async fn publisher(port: u16) -> Result<ReportClient> {
+        ReportClient::new(Config {
+            port,
+            host: "127.0.0.1".into(),
+            api_key: None,
+            idle_timeout: TimeDelta::seconds(60),
+            poll_time_idle: TimeDelta::seconds(3),
+            poll_time_window: TimeDelta::seconds(7),
+            no_server: false,
+            filters: Vec::new(),
+        })
+        .await
+        .map_err(|error| anyhow!("{error}"))
+    }
+
+    #[tokio::test]
+    async fn restarted_publisher_keeps_unobserved_gap_in_server_readback() -> Result<()> {
+        // Только синтетическая БД в памяти и временный loopback-порт.
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let device_id = format!("awatcher-test-{}-{port}", std::process::id());
+        let datastore = aw_datastore::Datastore::new_in_memory(false);
+        let state = ServerState::new(datastore, AssetResolver::new(None), device_id.clone());
+        let config = aw_server::config::AWConfig {
+            address: "127.0.0.1".into(),
+            port,
+            testing: true,
+            ..Default::default()
+        };
+        let rocket = build_rocket(state, config).ignite().await?;
+        let shutdown = rocket.shutdown();
+        drop(listener);
+        let mut server = tokio::spawn(async move { rocket.launch().await });
+
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
+            let first = publisher(port).await?;
+            first
+                .client
+                .wait_for_start()
+                .await
+                .map_err(|error| anyhow!("{error}"))?;
+            // Проверяем идентичность сервера перед любыми мутациями.
+            anyhow::ensure!(
+                first.client.get_info().await?.device_id == device_id,
+                "unexpected server identity"
+            );
+            let start = Utc.with_ymd_and_hms(2021, 3, 1, 13, 30, 0).unwrap();
+            for offset in [0, 3] {
+                first
+                    .ping(false, start + TimeDelta::seconds(offset), TimeDelta::zero())
+                    .await?;
+            }
+            drop(first);
+
+            let resumed = publisher(port).await?;
+            anyhow::ensure!(
+                resumed.client.get_info().await?.device_id == device_id,
+                "unexpected server identity after restart"
+            );
+            // Семь секунд без наблюдений меньше обычного AFK pulsetime (63 с).
+            for offset in [10, 13] {
+                resumed
+                    .ping(false, start + TimeDelta::seconds(offset), TimeDelta::zero())
+                    .await?;
+            }
+            let buckets = resumed.client.get_buckets().await?;
+            let name = buckets
+                .keys()
+                .find(|name| name.starts_with("aw-watcher-afk_"))
+                .ok_or_else(|| anyhow!("synthetic AFK bucket missing"))?;
+            let mut events = resumed.client.get_events(name, None, None, None).await?;
+            events.sort_by_key(|event| event.timestamp);
+            anyhow::ensure!(
+                events.len() == 2,
+                "expected two disjoint events, got {events:?}"
+            );
+            for (event, offset) in events.iter().zip([0, 10]) {
+                anyhow::ensure!(
+                    event.timestamp == start + TimeDelta::seconds(offset),
+                    "unexpected event start"
+                );
+                anyhow::ensure!(
+                    event.duration == TimeDelta::seconds(3),
+                    "unobserved gap was merged or observed interval was lost"
+                );
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await;
+
+        shutdown.notify();
+        match tokio::time::timeout(Duration::from_secs(10), &mut server).await {
+            Ok(joined) => {
+                joined??;
+            }
+            Err(_) => {
+                server.abort();
+                let _ = server.await;
+                return Err(anyhow!("synthetic server shutdown timeout"));
+            }
+        }
+        result??;
+        Ok(())
+    }
+}
