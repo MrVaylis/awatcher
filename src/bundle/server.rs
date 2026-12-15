@@ -36,7 +36,7 @@ pub async fn run(
     tokio::pin!(launch);
     let result = tokio::select! {
         result = &mut launch => result,
-        _ = stop.wait_for(|requested| *requested) => {
+        () = async { let _ = stop.wait_for(|requested| *requested).await; } => {
             shutdown.notify();
             launch.await
         }
